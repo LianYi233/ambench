@@ -2,6 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
+import math
+import os
 from collections.abc import Sequence
 
 import isaaclab.utils.math as math_utils
@@ -9,6 +12,7 @@ import torch
 from isaaclab.assets import RigidObject
 from pxr import UsdPhysics
 
+from ambench.evaluation.stable_grasp import update_stable_grasp
 from ambench.tasks.base.base_env import BaseEnv
 
 from .lemon_harvesting_env_cfg import LemonHarvestingEnvDefaultCfg
@@ -44,6 +48,21 @@ class LemonHarvesting(BaseEnv):
         self._lemon_anchor_pos_w = torch.zeros(self.num_envs, 3, device=self.device, dtype=torch.float32)
         self._gripper_anchor_pos_w = torch.zeros(self.num_envs, 3, device=self.device, dtype=torch.float32)
 
+        # Keep the original AM-Bench protocol unless strict evaluation is requested.
+        self._strict_success = os.environ.get("AMBENCH_STRICT_SUCCESS", "0") == "1"
+        min_grasp_time_s = float(os.environ.get("AMBENCH_STABLE_GRASP_S", "0.3")) if self._strict_success else 0.3
+        if not math.isfinite(min_grasp_time_s) or min_grasp_time_s <= 0:
+            raise ValueError("AMBENCH_STABLE_GRASP_S must be a positive, finite duration in seconds.")
+        self._stable_grasp_required_steps = math.ceil(min_grasp_time_s / self.dt)
+        self._lemon_stable_grasp_steps = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
+        self._lemon_stable_grasp_reference = torch.zeros(self.num_envs, 3, device=self.device, dtype=torch.float32)
+        if self._strict_success:
+            logging.getLogger(__name__).info(
+                "Strict lemon success: stable grasp >= %.3fs (%d environment steps); local drift <= 0.02m",
+                min_grasp_time_s,
+                self._stable_grasp_required_steps,
+            )
+
     def _setup_scene(self):
         super()._setup_scene()
 
@@ -69,8 +88,12 @@ class LemonHarvesting(BaseEnv):
         gripper_width = self.robot.data.joint_pos[:, self.gripper_joint_ids].sum(dim=1)
         gripper_open = gripper_width > self.cfg.gripper_open_threshold
         lemon_delivered_released = in_goal_region & gripper_open
-        return lemon_delivered_released, {
-            "lemon_grasped_and_detached": self._update_lemon_grasped_and_detached(),
+        grasped_and_detached = self._update_lemon_grasped_and_detached()
+        success = (
+            grasped_and_detached & lemon_delivered_released if self._strict_success else lemon_delivered_released
+        )
+        return success, {
+            "lemon_grasped_and_detached": grasped_and_detached,
             "lemon_delivered_released": lemon_delivered_released,
         }
 
@@ -112,7 +135,20 @@ class LemonHarvesting(BaseEnv):
             & (gripper_distance >= self.cfg.carry_distance_threshold)
             & (cosine >= self.cfg.grasp_direction_cosine_threshold)
         )
-        self._lemon_grasped_and_detached |= moved_together
+        if self._strict_success:
+            # Count only after the original grasp/motion evidence is present.
+            # A gripper-local reference avoids treating normal wrist rotation as slip.
+            relative_pos = math_utils.quat_apply_inverse(ee_state[:, 3:7], lemon_pos - gripper_tip_pos)
+            self._lemon_stable_grasp_steps, self._lemon_stable_grasp_reference = update_stable_grasp(
+                moved_together,
+                relative_pos,
+                self._lemon_stable_grasp_steps,
+                self._lemon_stable_grasp_reference,
+            )
+            # Latch confirmation for this rollout, including after intentional release.
+            self._lemon_grasped_and_detached |= self._lemon_stable_grasp_steps >= self._stable_grasp_required_steps
+        else:
+            self._lemon_grasped_and_detached |= moved_together
         return self._lemon_grasped_and_detached
 
     def _get_observations(self) -> dict:
@@ -212,6 +248,8 @@ class LemonHarvesting(BaseEnv):
         self._lemon_grasped_and_detached[env_ids] = False
         self._lemon_anchor_pos_w[env_ids] = lemon_pose[:, :3]
         self._gripper_anchor_pos_w[env_ids] = 0.0
+        self._lemon_stable_grasp_steps[env_ids] = 0
+        self._lemon_stable_grasp_reference[env_ids] = 0.0
 
         # Restore kinematic limes from the wall-local buffer written by the reset event.
         lime_wall_local_pos = self._lime_wall_local_pos[env_ids]
