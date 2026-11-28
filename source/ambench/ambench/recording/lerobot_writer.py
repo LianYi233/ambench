@@ -12,6 +12,8 @@ import numpy as np
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.utils import write_info
 
+from ambench.gripper_contacts import CONTACT_FEATURE_NAMES, contact_feature_array, present_contact_features
+
 from .dataset_common import (
     EpisodeWriterProtocol,
     build_action_vector,
@@ -61,6 +63,8 @@ class LeRobotSessionWriter:
             "action": build_action_vector(action),
             "task": self.task_prompt,
         }
+        for key in sorted(present_contact_features(obs)):
+            frame["observation." + key] = contact_feature_array(key, to_numpy_array(obs[key]))
         for camera_name, image in (images or {}).items():
             frame[f"observation.images.{camera_name}"] = to_numpy_array(image).astype(np.uint8, copy=False)
         return frame
@@ -99,6 +103,14 @@ class LeRobotSessionWriter:
         self._dataset.meta.info.setdefault("ambench", {})
         self._dataset.meta.info["ambench"]["action_semantics"] = resolve_action_semantics_from_env_cfg(self.env_cfg)
         self._dataset.meta.info["ambench"]["state_keys"] = list(self.state_keys)
+        if present_contact_features(features, "observation."):
+            self._dataset.meta.info["ambench"]["gripper_contacts"] = {
+                "sensor": "PhysX filtered rigid-body normal contact force",
+                "target": "yellow_lemon",
+                "finger_order": ["left", "right"],
+                "features": {"observation." + key: list(names) for key, names in CONTACT_FEATURE_NAMES.items()},
+                "fps": self.fps,
+            }
         write_info(self._dataset.meta.info, self.root)
         try:
             write_env_cfg(self.root, self.env_cfg)

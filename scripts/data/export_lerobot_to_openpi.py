@@ -19,6 +19,8 @@ from datasets import Dataset, Features, Image, Sequence, Value
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.utils.constants import HF_LEROBOT_HOME
 
+from ambench.gripper_contacts import CONTACT_FEATURE_NAMES, contact_feature_array, present_contact_features
+
 from ambench_learn.data.action_resampling import (
     BASE_JOINT_ABSOLUTE,
     EE_ABSOLUTE,
@@ -242,6 +244,8 @@ def openpi_frame(
             "OpenPI export supports canonical ee_absolute and base_joint_absolute datasets only. "
             f"Got action semantics {action_semantics!r}."
         )
+    for key in sorted(present_contact_features(item, "observation.")):
+        frame[key] = contact_feature_array(key, to_numpy(item["observation." + key]))
     if include_base_image:
         frame["base_image"] = image_from_item(item, base_image_key)
     return frame
@@ -264,7 +268,7 @@ def build_features(sample_frame: dict[str, Any]) -> dict[str, dict[str, Any]]:
             features[key] = {
                 "dtype": "float32",
                 "shape": tuple(array.shape),
-                "names": [f"{key}_{index}" for index in range(array.size)],
+                "names": list(CONTACT_FEATURE_NAMES[key]) if key in CONTACT_FEATURE_NAMES else [f"{key}_{index}" for index in range(array.size)],
             }
     return features
 
@@ -485,6 +489,7 @@ def main() -> None:
     prompt_map = load_task_prompt_map(args.task_prompt_map)
     output_dataset: OpenPIV21Writer | None = None
     output_action_semantics: str | None = None
+    output_contact_keys: set[str] | None = None
     reports: list[dict[str, Any]] = []
     for source_index, dataset_root in enumerate(resolved_roots):
         # Load and validate the source metadata before opening the dataset.
@@ -492,6 +497,11 @@ def main() -> None:
         info = json.loads(info_path.read_text(encoding="utf-8"))
         if not isinstance(info, dict):
             raise ValueError(f"Expected a JSON object in {info_path}.")
+        contact_keys = present_contact_features(info["features"], "observation.")
+        if output_contact_keys is None:
+            output_contact_keys = contact_keys
+        elif contact_keys != output_contact_keys:
+            raise ValueError("Cannot merge datasets with and without gripper contact telemetry.")
         repo_id = info.get("repo_id")
         if not isinstance(repo_id, str) or not repo_id:
             repo_id = f"ambench/local_export_{source_index}"
@@ -550,6 +560,7 @@ def main() -> None:
                             "schema": "openpi_am_bench",
                             "lerobot_version": OPENPI_LEROBOT_VERSION,
                             "include_base_image": not args.omit_base_image,
+                            "gripper_contact_features": sorted(contact_keys),
                         },
                     )
                 frames.append(frame)

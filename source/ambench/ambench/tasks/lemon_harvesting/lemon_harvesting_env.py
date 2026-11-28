@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import logging
 import math
 import os
@@ -10,7 +11,8 @@ from collections.abc import Sequence
 import isaaclab.utils.math as math_utils
 import torch
 from isaaclab.assets import RigidObject
-from pxr import UsdPhysics
+from isaaclab.sensors import ContactSensor, ContactSensorCfg
+from pxr import Usd, UsdPhysics
 
 from ambench.evaluation.stable_grasp import update_stable_grasp
 from ambench.tasks.base.base_env import BaseEnv
@@ -25,6 +27,13 @@ class LemonHarvesting(BaseEnv):
 
     def __init__(self, cfg: LemonHarvestingEnvDefaultCfg, render_mode: str | None = None, **kwargs):
         """Initialize task-local buffers derived from config values."""
+        self._enable_gripper_contacts = os.environ.get("AMBENCH_GRIPPER_CONTACTS", "0") == "1"
+        if self._enable_gripper_contacts:
+            if cfg.robot_profile.robot.robot_id != "fa_hexa":
+                raise ValueError("AMBENCH_GRIPPER_CONTACTS currently supports the FA-Hexa lemon task only.")
+            # Do not change the shared robot profile or any actuator settings.
+            cfg.robot_profile = copy.deepcopy(cfg.robot_profile)
+            cfg.robot_profile.robot.asset.spawn.activate_contact_sensors = True
         super().__init__(cfg, render_mode, **kwargs)
 
         # Per-env wall-local lime attachment offsets; the reset event overwrites active rows.
@@ -81,6 +90,56 @@ class LemonHarvesting(BaseEnv):
 
         self.container = RigidObject(self.cfg.container_object_cfg)
         self.scene.rigid_objects["container"] = self.container
+
+        if self._enable_gripper_contacts:
+            self._setup_gripper_contacts()
+
+    def _setup_gripper_contacts(self) -> None:
+        """Resolve the actual USD rigid bodies and register one filtered sensor per finger."""
+        stage = self.scene.stage
+        template = "/World/envs/env_0"
+        robot_root = stage.GetPrimAtPath(template + "/Robot")
+        lemon_body = stage.GetPrimAtPath(template + "/lemon/lemon_01")
+        if not robot_root.IsValid() or not lemon_body.IsValid() or not lemon_body.HasAPI(UsdPhysics.RigidBodyAPI):
+            raise RuntimeError("Cannot resolve FA-Hexa robot or lemon rigid body for contact sensing.")
+        filter_path = "/World/envs/env_.*/lemon/lemon_01"
+        for side, body_name in (("left", "manipulation_lfinger_link"), ("right", "manipulation_rfinger_link")):
+            matches = [
+                prim.GetPath().pathString
+                for prim in Usd.PrimRange(robot_root)
+                if prim.GetName() == body_name and prim.HasAPI(UsdPhysics.RigidBodyAPI)
+            ]
+            if len(matches) != 1:
+                raise RuntimeError(f"Expected one rigid body for {body_name}, found {matches}")
+            sensor_path = matches[0].replace(template, "/World/envs/env_.*", 1)
+            sensor = ContactSensor(ContactSensorCfg(
+                prim_path=sensor_path,
+                update_period=0.0,
+                history_length=0,
+                debug_vis=False,
+                filter_prim_paths_expr=[filter_path],
+            ))
+            self.scene.sensors[f"gripper_contact_{side}"] = sensor
+            logging.getLogger(__name__).warning("Gripper contact sensor %s: %s -> %s", side, sensor_path, filter_path)
+
+    def _read_gripper_contacts(self) -> dict[str, torch.Tensor]:
+        """Return per-env normal-force vectors (N) and finger joint telemetry."""
+        filtered, net = [], []
+        for side in ("left", "right"):
+            data = self.scene.sensors[f"gripper_contact_{side}"].data
+            matrix = data.force_matrix_w
+            if matrix is None or matrix.shape != (self.num_envs, 1, 1, 3):
+                raise RuntimeError(f"Unexpected {side} lemon contact matrix shape: {getattr(matrix, 'shape', None)}")
+            filtered.append(matrix[:, 0, 0, :])
+            net.append(data.net_forces_w[:, 0, :])
+        force = torch.stack(filtered, dim=1)
+        return {
+            "gripper_contact_force_w": force.flatten(1),
+            "gripper_contact_force_n": torch.linalg.vector_norm(force, dim=-1),
+            "gripper_net_force_w": torch.stack(net, dim=1).flatten(1),
+            "gripper_joint_pos": self.robot.data.joint_pos[:, self.gripper_joint_ids],
+            "gripper_joint_vel": self.robot.data.joint_vel[:, self.gripper_joint_ids],
+        }
 
     def _get_success(self) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Return lemon-delivery success and subtask criteria."""
@@ -182,6 +241,7 @@ class LemonHarvesting(BaseEnv):
         lemon_pos = lemon_pos - env_origins
         container_pos = container_pos - env_origins
 
+        contact_obs = self._read_gripper_contacts() if self._enable_gripper_contacts else {}
         obs_list = []
         for env_idx in range(self.num_envs):
             env_obs = {
@@ -202,6 +262,8 @@ class LemonHarvesting(BaseEnv):
             if arm_joint_vel is not None:
                 env_obs["arm_joint_vel"] = arm_joint_vel[env_idx]
 
+            # Snapshot the live sensor buffers before subsequent simulator steps.
+            env_obs.update({key: value[env_idx].clone() for key, value in contact_obs.items()})
             obs_list.append(env_obs)
 
         return {"policy": obs_list}

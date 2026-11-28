@@ -12,6 +12,8 @@ from typing import Any, Protocol
 import numpy as np
 import torch
 
+from ambench.gripper_contacts import CONTACT_FEATURE_NAMES, contact_feature_array, present_contact_features
+
 logger = logging.getLogger(__name__)
 
 
@@ -143,6 +145,15 @@ def build_lerobot_features(
             "names": [f"action_{idx}" for idx in range(action.shape[-1])],
         },
     }
+
+    for key in sorted(present_contact_features(sample_frame, "observation.")):
+        full_key = "observation." + key
+        array = contact_feature_array(key, sample_frame[full_key])
+        features[full_key] = {
+            "dtype": "float32",
+            "shape": tuple(array.shape),
+            "names": list(CONTACT_FEATURE_NAMES[key]),
+        }
 
     image_dtype = "video" if use_videos else "image"
     for key, value in sample_frame.items():

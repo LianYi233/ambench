@@ -328,6 +328,13 @@ class TrackingCollector:
             },
         }
 
+        # Optional synchronized sensor telemetry, not part of the policy input.
+        from ambench.gripper_contacts import present_contact_features
+
+        keys = present_contact_features(obs_policy)
+        if keys:
+            record["gripper_contacts"] = {key: _float_list(_vector(obs_policy[key])) for key in sorted(keys)}
+
         self.prev_desired_base_pos = None if desired_base_pos is None else desired_base_pos.copy()
         self.prev_desired_base_quat = None if desired_base_quat is None else desired_base_quat.copy()
         self.prev_desired_joint_pos = None if desired_joint_pos is None else desired_joint_pos.copy()
