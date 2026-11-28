@@ -112,6 +112,34 @@ class RecordVideo(gym.Wrapper):
                     writer.finalize_episode(self.episode_ids[env_id])
         super().close()
 
+
+    # AMBENCH_VIDEO_SUCCESS_LABEL
+    def label_episode(self, env_id, episode_idx, success):
+        if self.episode_ids[env_id] == episode_idx:
+            writer = self._writers[env_id]
+            writer.finalize_episode(episode_idx)
+            self.episode_ids[env_id] += 1
+            writer.reset()
+
+        label = "TRUE" if success else "FALSE"
+        pattern = (
+            f"{self.name_prefix}-*-env{env_id}-eps{episode_idx}.*"
+        )
+
+        for src in self.video_folder.glob(pattern):
+            if src.suffix not in (".mp4", ".gif"):
+                continue
+
+            dst = src.with_name(
+                f"{src.stem}-{label}{src.suffix}"
+            )
+
+            if dst.exists():
+                raise FileExistsError(dst)
+
+            src.rename(dst)
+            logger.info("Labeled video: %s", dst)
+
     def _capture_frame(self) -> None:
         captured_any = False
         for env_id, writer in enumerate(self._writers):

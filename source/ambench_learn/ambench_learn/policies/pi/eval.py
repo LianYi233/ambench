@@ -32,6 +32,12 @@ from ambench_learn.eval.run import EvalRun
 # add argparse arguments
 parser = argparse.ArgumentParser(description="Evaluate OpenPI policies zero-shot on Isaac Lab environments.")
 add_common_eval_args(parser)
+parser.add_argument(
+    "--ee-only",
+    action="store_true",
+    help="Only send end-effector camera to OpenPI.",
+)
+
 parser.add_argument("--prompt", type=str, default=None, help="Language instruction prompt (required).")
 parser.add_argument("--host", type=str, default="localhost", help="Host running the remote OpenPI policy server.")
 parser.add_argument("--port", type=int, default=8000, help="Port used by the remote OpenPI policy server.")
@@ -89,7 +95,7 @@ except OSError as error:
 
 # Launch the simulator.
 args_cli.enable_cameras = True
-app_launcher = AppLauncher(args_cli)
+app_launcher = AppLauncher(args_cli, multi_gpu=False)
 simulation_app = app_launcher.app
 
 """Rest everything follows."""
@@ -137,6 +143,14 @@ def _run_rollout_batch(
     else:
         raw_obs, _ = env.reset(seed=batch.seed)
 
+
+    # AMBENCH_VIDEO_SUCCESS_LABEL
+    video_episode_ids = (
+        list(env.episode_ids)
+        if isinstance(env, RecordVideo)
+        else None
+    )
+
     action_plans: list[collections.deque[torch.Tensor]] = [collections.deque() for _ in env_indices]
     success = [False for _ in env_indices]
     done = [env_index not in tracked_env_indices for env_index in env_indices]
@@ -176,6 +190,8 @@ def _run_rollout_batch(
                         action_semantics=action_semantics,
                         prompt=args.prompt,
                     )
+                    if args.ee_only:
+                        example.pop("am_bench/base_image", None)
                     output = client.infer(example)
                     actions = np.asarray(output["actions"], dtype=np.float32).copy()
                     action_plans[env_index] = expand_policy_actions(
@@ -256,6 +272,13 @@ def _run_rollout_batch(
             termination_reason=termination_reasons[env_index],
             extra=success_criteria[env_index].to_record(),
         )
+
+        if video_episode_ids is not None:
+            env.label_episode(
+                env_id=env_index,
+                episode_idx=video_episode_ids[env_index],
+                success=bool(rollout_record["success"]),
+            )
         eval_run.print_rollout_finished(rollout_record, total=args.num_rollouts)
     return stop_evaluation
 
