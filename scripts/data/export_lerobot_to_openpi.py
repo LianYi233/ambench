@@ -530,6 +530,7 @@ def main() -> None:
             "stride": stride,
             "raw_frames": int(raw_dataset.num_frames),
             "logical_frames": sum(episode.logical_length for episode in episodes),
+            "lemon_contact_model": dataset_metadata(info).get("lemon_contact_model"),
         })
 
         for episode in episodes:

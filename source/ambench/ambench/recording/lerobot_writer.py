@@ -111,6 +111,19 @@ class LeRobotSessionWriter:
                 "features": {"observation." + key: list(names) for key, names in CONTACT_FEATURE_NAMES.items()},
                 "fps": self.fps,
             }
+        if hasattr(self.env_cfg, "lemon_contact_model"):
+            mode = self.env_cfg.lemon_contact_model
+            self._dataset.meta.info["ambench"]["lemon_contact_model"] = {
+                "mode": mode,
+                "stiffness": self.env_cfg.lemon_contact_stiffness,
+                "damping": self.env_cfg.lemon_contact_damping,
+                "material_override": mode != "rigid",
+                "static_friction": None if mode == "rigid" else 0.5,
+                "dynamic_friction": None if mode == "rigid" else 0.5,
+                "restitution": None if mode == "rigid" else 0.0,
+                "friction_combine_mode": None if mode == "rigid" else "average",
+                "restitution_combine_mode": None if mode == "rigid" else "average",
+            }
         write_info(self._dataset.meta.info, self.root)
         try:
             write_env_cfg(self.root, self.env_cfg)

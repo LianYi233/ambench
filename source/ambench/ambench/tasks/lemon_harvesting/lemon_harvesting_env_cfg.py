@@ -76,6 +76,11 @@ class LemonHarvestingEnvDefaultCfg(BaseEnvCfg):
         orientation=wall_rotation,
     )
 
+    # Resolved at environment creation and persisted alongside recorded data.
+    lemon_contact_model: str = "rigid"
+    lemon_contact_stiffness: float = 0.0
+    lemon_contact_damping: float = 0.0
+
     # Lemon configuration
     lemon_object_cfg: RigidObjectCfg = RigidObjectCfg(
         prim_path="/World/envs/env_.*/lemon",

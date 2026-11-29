@@ -7,14 +7,17 @@ import logging
 import math
 import os
 from collections.abc import Sequence
+from dataclasses import fields
 
+import isaaclab.sim as sim_utils
 import isaaclab.utils.math as math_utils
 import torch
 from isaaclab.assets import RigidObject
 from isaaclab.sensors import ContactSensor, ContactSensorCfg
-from pxr import Usd, UsdPhysics
+from pxr import PhysxSchema, Usd, UsdPhysics, UsdShade
 
 from ambench.evaluation.stable_grasp import update_stable_grasp
+from ambench.lemon_contact_model import resolve_lemon_contact_model
 from ambench.tasks.base.base_env import BaseEnv
 
 from .lemon_harvesting_env_cfg import LemonHarvestingEnvDefaultCfg
@@ -27,6 +30,27 @@ class LemonHarvesting(BaseEnv):
 
     def __init__(self, cfg: LemonHarvestingEnvDefaultCfg, render_mode: str | None = None, **kwargs):
         """Initialize task-local buffers derived from config values."""
+        contact_model = resolve_lemon_contact_model(os.environ)
+        cfg.lemon_contact_model = contact_model.mode
+        cfg.lemon_contact_stiffness = contact_model.stiffness
+        cfg.lemon_contact_damping = contact_model.damping
+        if contact_model.override_material:
+            # Keep the original USD, mass, rigid properties, and attachment mechanism.
+            # The built-in spawner uses RigidBodyMaterialCfg defaults for friction
+            # and restitution. matched_rigid provides a same-material control.
+            cfg.lemon_object_cfg = copy.deepcopy(cfg.lemon_object_cfg)
+            original_spawn = cfg.lemon_object_cfg.spawn
+            spawn_kwargs = {
+                field.name: copy.deepcopy(getattr(original_spawn, field.name))
+                for field in fields(original_spawn)
+                if field.init and field.name != "func"
+            }
+            cfg.lemon_object_cfg.spawn = sim_utils.UsdFileWithCompliantContactCfg(
+                **spawn_kwargs,
+                physics_material_prim_path="lemon_01",
+                compliant_contact_stiffness=contact_model.stiffness,
+                compliant_contact_damping=contact_model.damping,
+            )
         self._enable_gripper_contacts = os.environ.get("AMBENCH_GRIPPER_CONTACTS", "0") == "1"
         if self._enable_gripper_contacts:
             if cfg.robot_profile.robot.robot_id != "fa_hexa":
@@ -80,6 +104,8 @@ class LemonHarvesting(BaseEnv):
 
         self.lemon_object = RigidObject(self.cfg.lemon_object_cfg)
         self.scene.rigid_objects["lemon_object"] = self.lemon_object
+        if self.cfg.lemon_contact_model != "rigid":
+            self._verify_lemon_contact_material()
 
         self.lime_objects = [RigidObject(cfg) for cfg in self.cfg.lime_object_cfgs]
         for i, lime_obj in enumerate(self.lime_objects, start=1):
@@ -93,6 +119,34 @@ class LemonHarvesting(BaseEnv):
 
         if self._enable_gripper_contacts:
             self._setup_gripper_contacts()
+
+    def _verify_lemon_contact_material(self) -> None:
+        """Fail early if the built-in material spawner did not bind the lemon colliders."""
+        stage = self.scene.stage
+        body = stage.GetPrimAtPath("/World/envs/env_0/lemon/lemon_01")
+        if not body.IsValid():
+            raise RuntimeError("Cannot resolve lemon rigid body for compliant contact material.")
+        colliders = [prim for prim in Usd.PrimRange(body, Usd.TraverseInstanceProxies())
+                     if prim.HasAPI(UsdPhysics.CollisionAPI)]
+        if not colliders:
+            raise RuntimeError("No collision prims found under lemon_01.")
+        expected_path = str(body.GetPath()) + "/compliant_material"
+        for prim in colliders:
+            material, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial("physics")
+            if not material or str(material.GetPath()) != expected_path:
+                raise RuntimeError(f"Compliant material was not bound to {prim.GetPath()}.")
+        material_prim = stage.GetPrimAtPath(expected_path)
+        api = PhysxSchema.PhysxMaterialAPI(material_prim)
+        stiffness = api.GetCompliantContactStiffnessAttr().Get()
+        damping = api.GetCompliantContactDampingAttr().Get()
+        if not math.isclose(stiffness, self.cfg.lemon_contact_stiffness, rel_tol=1e-5, abs_tol=1e-6):
+            raise RuntimeError(f"Unexpected lemon contact stiffness: {stiffness}")
+        if not math.isclose(damping, self.cfg.lemon_contact_damping, rel_tol=1e-5, abs_tol=1e-6):
+            raise RuntimeError(f"Unexpected lemon contact damping: {damping}")
+        logging.getLogger(__name__).warning(
+            "Lemon contact model=%s stiffness=%g damping=%g colliders=%d",
+            self.cfg.lemon_contact_model, stiffness, damping, len(colliders),
+        )
 
     def _setup_gripper_contacts(self) -> None:
         """Resolve the actual USD rigid bodies and register one filtered sensor per finger."""
