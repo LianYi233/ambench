@@ -118,11 +118,8 @@ class LeRobotSessionWriter:
                 "stiffness": self.env_cfg.lemon_contact_stiffness,
                 "damping": self.env_cfg.lemon_contact_damping,
                 "material_override": mode != "rigid",
-                "static_friction": None if mode == "rigid" else 0.5,
-                "dynamic_friction": None if mode == "rigid" else 0.5,
-                "restitution": None if mode == "rigid" else 0.0,
-                "friction_combine_mode": None if mode == "rigid" else "average",
-                "restitution_combine_mode": None if mode == "rigid" else "average",
+                "material_protocol": "preserve_original_v2",
+                "resolved_materials": list(self.env_cfg.lemon_contact_materials),
             }
         write_info(self._dataset.meta.info, self.root)
         try:

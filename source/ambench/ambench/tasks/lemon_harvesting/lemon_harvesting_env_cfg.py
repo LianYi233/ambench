@@ -80,6 +80,7 @@ class LemonHarvestingEnvDefaultCfg(BaseEnvCfg):
     lemon_contact_model: str = "rigid"
     lemon_contact_stiffness: float = 0.0
     lemon_contact_damping: float = 0.0
+    lemon_contact_materials: list[dict] = []
 
     # Lemon configuration
     lemon_object_cfg: RigidObjectCfg = RigidObjectCfg(

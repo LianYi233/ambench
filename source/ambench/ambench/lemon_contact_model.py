@@ -20,7 +20,7 @@ class LemonContactModel:
 
 
 def resolve_lemon_contact_model(env: Mapping[str, str]) -> LemonContactModel:
-    """Original rigid is unchanged; matched rigid uses the compliant material defaults."""
+    """Original rigid is unchanged; matched rigid copies its material with compliance disabled."""
     mode = env.get("AMBENCH_LEMON_CONTACT_MODEL", "rigid").strip().lower()
     if mode not in {"rigid", "matched_rigid", "compliant"}:
         raise ValueError(f"Unsupported AMBENCH_LEMON_CONTACT_MODEL: {mode!r}")
