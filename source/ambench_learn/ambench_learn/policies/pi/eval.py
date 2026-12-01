@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import os
 import socket
 from urllib.parse import urlparse
 
@@ -38,6 +39,7 @@ parser.add_argument(
     help="Only send end-effector camera to OpenPI.",
 )
 
+parser.add_argument("--force-aware", action="store_true", help="Send the two measured lemon contact-force magnitudes to a force-aware policy.")
 parser.add_argument("--prompt", type=str, default=None, help="Language instruction prompt (required).")
 parser.add_argument("--host", type=str, default="localhost", help="Host running the remote OpenPI policy server.")
 parser.add_argument("--port", type=int, default=8000, help="Port used by the remote OpenPI policy server.")
@@ -76,6 +78,8 @@ except ValueError as error:
     parser.error(str(error))
 if not args_cli.prompt:
     parser.error("--prompt is required.")
+if args_cli.force_aware and os.environ.get("AMBENCH_GRIPPER_CONTACTS") != "1":
+    parser.error("--force-aware requires AMBENCH_GRIPPER_CONTACTS=1.")
 if args_cli.n_action_steps < 1:
     parser.error(f"--n-action-steps must be >= 1, got {args_cli.n_action_steps}")
 if args_cli.policy_target_hz is not None and args_cli.policy_target_hz < 1:
@@ -189,6 +193,7 @@ def _run_rollout_batch(
                         env_index=env_index,
                         action_semantics=action_semantics,
                         prompt=args.prompt,
+                        force_aware=args.force_aware,
                     )
                     if args.ee_only:
                         example.pop("am_bench/base_image", None)
@@ -287,6 +292,10 @@ def main() -> None:
     args = args_cli
     client = websocket_client_policy.WebsocketClientPolicy(host=socket_host, port=socket_port)
     server_metadata = client.get_server_metadata()
+    if bool(server_metadata.get("force_aware", False)) != args.force_aware:
+        raise ValueError("--force-aware must match the policy server metadata.")
+    if args.force_aware and server_metadata.get("state_dim") != 10:
+        raise ValueError("Force-aware policy must advertise a 10D state.")
     run_dir = resolve_eval_output_dir(policy="PI", task=args.task, output_dir=args.output_dir)
 
     scene_camera_cfg = (
@@ -332,6 +341,7 @@ def main() -> None:
             **build_common_eval_metadata(args, output_dir=run_dir),
             "Policy ID": args.policy_id,
             "Prompt": args.prompt,
+            "Force-aware": args.force_aware,
             "Server metadata": server_metadata,
             "Eval overrides": eval_overrides or None,
         },
