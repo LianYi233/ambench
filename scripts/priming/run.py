@@ -103,17 +103,20 @@ def schedule(cfg, step):
 
 
 def stages(args):
+    # Even Direct uses the same preparation boundary for optimizer/schedule
+    # matching. It performs conditional flow for all updates.
+    if args.sap_steps < 1 or args.bridge_steps < 1 or args.sap_steps + args.bridge_steps >= args.steps:
+        raise ValueError("Require positive SAP/Bridge budgets and a nonempty Adaptation phase.")
     if args.variant == "direct":
         return 0, 0, args.steps
-    if args.sap_steps < 1 or args.bridge_steps < 1 or args.sap_steps + args.bridge_steps >= args.steps:
-        raise ValueError("Staged runs require positive SAP, Bridge, and Adaptation budgets.")
     return args.sap_steps, args.bridge_steps, args.steps - args.sap_steps - args.bridge_steps
 
 
 def run_path(cfg, args):
     cpc = "nocpc" if args.no_cpc else "cpc"
     modality = "force" if args.force else "vision"
-    run = args.run_name or f"{args.variant}-{modality}-{cpc}-p{args.n_vlm}-{args.n_action}-seed{args.seed}"
+    transition_suffix = "" if args.transition == "reset_restart" else "-carry-global"
+    run = args.run_name or f"{args.variant}-{modality}-{cpc}-p{args.n_vlm}-{args.n_action}-seed{args.seed}{transition_suffix}"
     if Path(run).name != run or run in {"", ".", ".."}:
         raise ValueError("Run name must be a single path component.")
     return Path(cfg.checkpoint_base_dir) / "priming" / run / str(args.steps)
@@ -142,7 +145,12 @@ def save_final(cfg, args, model, optim, stats, steps, elapsed):
         "lr_schedule": dataclasses.asdict(cfg.lr_schedule),
         "optimizer": dataclasses.asdict(cfg.optimizer),
         "wall_time_s": elapsed,
-        "schedule_policy": "single global LR schedule; no optimizer reset",
+        "transition": args.transition,
+        "transition_step": args.sap_steps + args.bridge_steps,
+        "schedule_policy": (
+            "matched AdamW reset and LR restart at preparation boundary"
+            if args.transition == "reset_restart" else "matched global LR; carry AdamW state"
+        ),
         "trainable_parameters": model.vlm_prompt.numel() + model.action_prompt.numel(),
     }
     (tmp / "priming.json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -169,6 +177,7 @@ def train(cfg, stats, args, smoke=False):
     try:
         stage_steps = (1, 1, 1) if smoke else stages(args)
         total = sum(stage_steps)
+        transition_at = 2 if smoke else args.sap_steps + args.bridge_steps
         if not smoke and (run_path(cfg, args).exists() or run_path(cfg, args).with_name("tmp_" + str(args.steps)).exists()):
             raise FileExistsError(run_path(cfg, args))
         model = load_model(cfg, args, device)
@@ -236,18 +245,25 @@ def train(cfg, stats, args, smoke=False):
                     print(f"[SAP] {step}/{total} loss={loss.item():.6f} lr={lr:.3g}", flush=True)
             del it, loader, sap
 
-        # Bridge and formal adaptation use the original force-aware/baseline
-        # loader and conditional flow. No optimizer reset: the matched direct
-        # control uses the same LR at the same cumulative update.
+        # Bridge and formal adaptation use the same conditional objective.
+        # Distinguish them by the original PrimingVLA transition: reset AdamW
+        # moments and restart LR at the boundary. Direct uses the SAME
+        # boundary and schedule, so this transition is not a SAP confound.
         flow = data_loader.create_data_loader(cfg, framework="pytorch", shuffle=True)
         for observation, actions in flow:
             if step >= total:
                 break
-            stage = "BRIDGE" if step < stage_steps[0] + stage_steps[1] else "ADAPT"
+            stage = ("DIRECT" if args.variant == "direct" and not smoke else
+                     ("BRIDGE" if step < transition_at else "ADAPT"))
+            if step == transition_at and args.transition == "reset_restart":
+                optim.state.clear()
+                if rank == 0:
+                    print(f"[TRANSITION] step={step}: AdamW reset + LR restart", flush=True)
             observation = jax.tree.map(lambda x: x.to(device), observation)
             actions = actions.to(device, dtype=torch.float32)
             optim.zero_grad(set_to_none=True)
-            lr = schedule(cfg, step)
+            lr_step = step - transition_at if args.transition == "reset_restart" and step >= transition_at else step
+            lr = schedule(cfg, lr_step)
             for g in optim.param_groups:
                 g["lr"] = lr
             loss = wrapper(observation, actions, objective="flow")
@@ -259,10 +275,13 @@ def train(cfg, stats, args, smoke=False):
                     raise RuntimeError(f"{stage}: missing or nonfinite prompt gradient")
                 if smoke and not bool(p.grad.norm() > 0):
                     raise RuntimeError(f"{stage}: zero prompt gradient")
-            torch.nn.utils.clip_grad_norm_(
-                [model.vlm_prompt, model.action_prompt], cfg.optimizer.clip_gradient_norm,
-                error_if_nonfinite=True,
-            )
+            # Match the original preparation regime (no clipping in SAP or
+            # Bridge), with the same clipping boundary in Direct.
+            if step >= transition_at and cfg.optimizer.clip_gradient_norm > 0:
+                torch.nn.utils.clip_grad_norm_(
+                    [model.vlm_prompt, model.action_prompt], cfg.optimizer.clip_gradient_norm,
+                    error_if_nonfinite=True,
+                )
             vr, ar, scale = cpc_step(optim, enabled=not args.no_cpc)
             step += 1
             if rank == 0 and (step % 100 == 0 or step == stage_steps[0] + 1 or
@@ -304,6 +323,9 @@ def serve(cfg, args):
         "n_vlm": args.n_vlm, "n_action": args.n_action,
         "seed": args.seed, "state_dim": 10 if args.force else 8,
         "action_horizon": 50, "action_dim": 32,
+        "transition": args.transition,
+        "transition_step": args.sap_steps + args.bridge_steps,
+        "stage_steps": list(stages(args)),
     }
     for k, v in expected.items():
         if meta.get(k) != v:
@@ -347,6 +369,7 @@ def main():
     p.add_argument("--variant", choices=VARIANTS, default="priming")
     p.add_argument("--force", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--no-cpc", action="store_true")
+    p.add_argument("--transition", choices=["reset_restart", "carry_global"], default="reset_restart")
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--sap-steps", type=int, default=2000)
     p.add_argument("--bridge-steps", type=int, default=500)

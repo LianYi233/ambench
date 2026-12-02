@@ -26,10 +26,14 @@ that export. A later dynamics-supervised extension would need those signals.
 - Original attention visibility retained for training AND cached inference.
   CPC bounds relative AdamW learning updates, excluding weight decay,
   as in original PrimingVLA; it is bypassed during SAP.
-- Deliberate adaptation from original recipe: same cumulative LR schedule
-  and uninterrupted AdamW state across Bridge -> Adaptation, so direct vs
-  staged compares schedules with matched global LR. SAP and flow use separate
-  loaders over the same episode/frame universe. Not exact GPU-hour matching.
+- At the Bridge -> Adaptation boundary (2500 updates), reset AdamW moments
+  and restart LR, as in the original staged recipe. Direct uses exactly
+  the same reset/restart boundary, LR schedule and clipping boundary.
+  Set --transition carry_global for a matched no-reset/global-LR control.
+  Both recipes inherit the local compliant baseline optimizer/LR values;
+  this is not a byte-for-byte port of the LeRobot trainer. SAP and flow use
+  separate loaders over the same episode/frame universe. Not exact GPU-hour
+  matching.
 - --variant direct: 10000 conditional updates, same prompt count and CPC.
   --variant full_mask: SAP with all valid actions noised.
   --variant shuffled: shuffle valid action positions before SAP; negative
