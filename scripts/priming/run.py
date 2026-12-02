@@ -250,9 +250,10 @@ def train(cfg, stats, args, smoke=False):
         # moments and restart LR at the boundary. Direct uses the SAME
         # boundary and schedule, so this transition is not a SAP confound.
         flow = data_loader.create_data_loader(cfg, framework="pytorch", shuffle=True)
+        # Stop after the last optimizer update, before fetching another CPU batch.
+        # A for-loop guard at its start would overwrite observation/actions with
+        # that extra batch, breaking the cached-inference smoke check below.
         for observation, actions in flow:
-            if step >= total:
-                break
             stage = ("DIRECT" if args.variant == "direct" and not smoke else
                      ("BRIDGE" if step < transition_at else "ADAPT"))
             if step == transition_at and args.transition == "reset_restart":
@@ -288,6 +289,8 @@ def train(cfg, stats, args, smoke=False):
                               step == stage_steps[0] + stage_steps[1] or step == total or smoke):
                 print(f"[{stage}] {step}/{total} loss={loss.item():.6f} lr={lr:.3g} "
                       f"CPC_vlm={vr:.3g} CPC_action={ar:.3g} CPC_scale={scale:.3g}", flush=True)
+            if step >= total:
+                break
 
         if step != total:
             raise RuntimeError(f"Unexpected training termination at {step}/{total}")
@@ -295,6 +298,13 @@ def train(cfg, stats, args, smoke=False):
             # Exercise the cached denoising path with a real observation, not
             # just the training path. No checkpoints written by smoke.
             model.eval()
+            # Explicit device placement also protects the smoke test against
+            # future changes to the loader or the final-batch selection.
+            observation = jax.tree.map(lambda x: x.to(device), observation)
+            actions = actions.to(device, dtype=torch.float32)
+            if any(x.device != device for x in jax.tree.leaves(observation)):
+                raise RuntimeError(f"Smoke observation is not fully on {device}")
+            print(f"[RANK {rank}] Cached inference smoke: observation and model on {device}", flush=True)
             with torch.no_grad():
                 act = model.sample_actions(device, observation, num_steps=2)
             if act.shape != actions.shape or not torch.isfinite(act).all():
