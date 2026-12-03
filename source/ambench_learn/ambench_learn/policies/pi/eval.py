@@ -40,6 +40,7 @@ parser.add_argument(
 )
 
 parser.add_argument("--force-aware", action="store_true", help="Send the two measured lemon contact-force magnitudes to a force-aware policy.")
+parser.add_argument("--expected-checkpoint", type=str, default=None, help="Fail before environment creation if the connected policy advertises a different checkpoint path.")
 parser.add_argument("--prompt", type=str, default=None, help="Language instruction prompt (required).")
 parser.add_argument("--host", type=str, default="localhost", help="Host running the remote OpenPI policy server.")
 parser.add_argument("--port", type=int, default=8000, help="Port used by the remote OpenPI policy server.")
@@ -292,6 +293,10 @@ def main() -> None:
     args = args_cli
     client = websocket_client_policy.WebsocketClientPolicy(host=socket_host, port=socket_port)
     server_metadata = client.get_server_metadata()
+    if args.expected_checkpoint is not None:
+        advertised = str(server_metadata.get("checkpoint", "")).rstrip("/")
+        if advertised != args.expected_checkpoint.rstrip("/"):
+            raise ValueError(f"Wrong policy checkpoint: {advertised!r}; expected {args.expected_checkpoint!r}")
     if bool(server_metadata.get("force_aware", False)) != args.force_aware:
         raise ValueError("--force-aware must match the policy server metadata.")
     if args.force_aware and server_metadata.get("state_dim") != 10:

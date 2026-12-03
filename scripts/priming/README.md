@@ -111,6 +111,29 @@ directory. For --no-force checkpoints omit --force-aware. Evaluate direct
 with --variant direct and its own port/directory. Never reuse baseline
 combined directories.
 
+### Resumable evaluation on the 4090
+
+Keep the existing IsaacLab environment. Checkout the priming branch on the
+4090 and activate the existing AM-Bench environment. With the two A100
+services and SSH forwards ready (8006 -> 18006 for priming, 8007 -> 18007 for
+direct), run:
+
+```bash
+cd ~/AMBench/ambench
+source ~/AMBench/activate_ambench.sh
+python -u scripts/priming/eval_resume.py --check-only
+set -o pipefail
+python -u scripts/priming/eval_resume.py 2>&1 | tee -a ~/AMBench/logs/eval_priming_resume.log
+```
+
+The script validates complete checkpoint identities, uses separate attempt
+directories and resumes from the next unfinished seed. The evaluator checks
+the checkpoint again on its actual WebSocket connection. Existing results
+are not overwritten; missing summaries or non-network errors require manual
+inspection. A real SSH outage must be repaired before restarting the script.
+Use `--variants priming` or `--variants direct` to evaluate just one model,
+or override the two local ports if needed. No model retraining is required.
+
 ## Verification status
 
 The CPU tests and smoke test are supplied for execution in the existing
