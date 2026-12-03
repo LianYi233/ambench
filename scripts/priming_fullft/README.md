@@ -68,16 +68,24 @@ CUDA_VISIBLE_DEVICES="" python -u ../../scripts/priming_fullft/run.py check
 Check verifies actual local 50% baseline metadata and stats, and compares
 normalized SAP actions with the original training loader. Do not bypass a
 mismatch. The launcher pins physical GPU2,3 and uses a global batch of 8
-(local batch 4), with conservative free-memory checks. It exports the
-required environment variables inside the script so tmux cannot lose them.
+(local batch 4), with a configurable 55 GiB free-memory preflight per GPU.
+For example, set MIN_FREE_GIB=60 before the launcher to require more
+headroom. This threshold is not a model-memory guarantee or reservation.
+Use the per-rank [MEMORY] diagnostics to inspect cumulative peak PyTorch
+allocated/reserved memory and instantaneous device-wide free memory.
+The launcher exports the required environment variables inside the script
+so tmux cannot lose them.
 
 ```bash
 cd ~/ambench
 bash scripts/priming_fullft/launch_gpu23.sh smoke
 ```
 
-Smoke performs one actual optimizer step per phase and stock cached inference.
-No checkpoint is saved. If BOTH smoke tests pass, in tmux run:
+Smoke performs two actual optimizer steps per phase (six updates total)
+and stock cached inference. No checkpoint is saved. Inspect both ranks'
+peak allocated/reserved memory and remaining device memory; account for
+non-PyTorch allocations and other jobs. If BOTH smoke tests pass with
+reasonable headroom, in tmux run:
 
 ```bash
 cd ~/ambench

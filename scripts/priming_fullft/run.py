@@ -282,7 +282,9 @@ def train(cfg, stats, args, smoke=False):
         dist.init_process_group("nccl")
     try:
         seed_phase(cfg.seed, rank)
-        stage_steps = (1, 1, 1) if smoke else (PREPARATION, BRIDGE, ADAPT)
+        # Two steps per phase exercise both first-step AdamW allocations and
+        # subsequent updates with existing optimizer moments.
+        stage_steps = (2, 2, 2) if smoke else (PREPARATION, BRIDGE, ADAPT)
         prepare, bridge, adapt = stage_steps
         total = sum(stage_steps)
         transition_at = prepare + bridge
@@ -372,6 +374,13 @@ def train(cfg, stats, args, smoke=False):
                 print(f"[{stage}] {step}/{total} loss={loss.item():.6f} "
                       f"lr={lr:.3g} grad_norm={float(grad_norm):.4f} "
                       f"peak_GiB={torch.cuda.max_memory_allocated(device)/2**30:.2f}", flush=True)
+            if smoke or step in (1, prepare, prepare+1, transition_at, transition_at+1, total) or step % 100 == 0:
+                free, capacity = torch.cuda.mem_get_info(device)
+                print(f"[MEMORY] rank={rank} stage={stage} step={step} "
+                      f"peak_allocated_GiB={torch.cuda.max_memory_allocated(device)/2**30:.2f} "
+                      f"peak_reserved_GiB={torch.cuda.max_memory_reserved(device)/2**30:.2f} "
+                      f"device_free_GiB={free/2**30:.2f} "
+                      f"device_total_GiB={capacity/2**30:.2f}", flush=True)
 
         # Stage I: matched conditional preparation vs image-free SAP.
         if step == 0:
