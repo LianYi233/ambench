@@ -17,7 +17,12 @@ Both use Compliant80, EE-only images, 10D state (including left/right force),
 original 8D physical actions and 32D padded flow target, H50, 20Hz, seed 0,
 global batch 8, BF16. Both inherit the successful force-aware baseline LR,
 AdamW and gradient clipping. Both reset AdamW moments and restart LR at step
-2500. Same update counts and same phase-II data/noise seed. In the first
+2500. Both use explicit phase-specific sampler and RNG seeds (0, 100000,
+200000) with a new conditional iterator at each boundary. This ensures
+the same phase starts when restarting from a checkpoint; GPU kernels are
+not guaranteed bitwise deterministic. The new two-GPU protocol disables
+AdamW foreach to reduce peak optimizer memory. Same update counts and
+same phase-specific data/noise seed. In the first
 phase, VLM weights do not change. SAP does not run the VLM; matched
 conditional preparation computes and discards VLM gradients before AdamW
 to keep DDP registration stable. No AdamW moment or decay update is applied
@@ -62,32 +67,46 @@ CUDA_VISIBLE_DEVICES="" python -u ../../scripts/priming_fullft/run.py check
 
 Check verifies actual local 50% baseline metadata and stats, and compares
 normalized SAP actions with the original training loader. Do not bypass a
-mismatch. Run the following ONLY after confirming 4 GPUs are free; change
-the visible devices and nproc_per_node together (global batch remains 8).
+mismatch. The launcher pins physical GPU2,3 and uses a global batch of 8
+(local batch 4), with conservative free-memory checks. It exports the
+required environment variables inside the script so tmux cannot lose them.
 
 ```bash
-export CUDA_VISIBLE_DEVICES=0,1,2,3
-for VARIANT in priming matched; do
-  torchrun --standalone --nproc_per_node=4 ../../scripts/priming_fullft/run.py smoke --variant "$VARIANT" \
-    2>&1 | tee "$HOME/ambench/logs/fullft-${VARIANT}-smoke.log" || break
-done
+cd ~/ambench
+bash scripts/priming_fullft/launch_gpu23.sh smoke
 ```
 
 Smoke performs one actual optimizer step per phase and stock cached inference.
 No checkpoint is saved. If BOTH smoke tests pass, in tmux run:
 
 ```bash
-set -eo pipefail
-for VARIANT in priming matched; do
-  torchrun --standalone --nproc_per_node=4 ../../scripts/priming_fullft/run.py train --variant "$VARIANT" \
-    2>&1 | tee "$HOME/ambench/logs/fullft-${VARIANT}-force-10k.log"
-done
+cd ~/ambench
+bash scripts/priming_fullft/launch_gpu23.sh train
 ```
 
-Output: /data1/wyn/chkpt/AMBench/priming_fullft/{priming,matched}-force-fullft-10000-seed0/10000.
-Only final full model.safetensors, metadata.pt, action_first.json and assets
-are saved. Optional --save-optimizer includes the large final optimizer.pt.
-There is no mid-run resume checkpoint; no previous baseline is overwritten.
+Run one variant with `bash scripts/priming_fullft/launch_gpu23.sh train priming`.
+Both training and recovery require two ranks to match the new protocol.
+Output: /data1/wyn/chkpt/AMBench/priming_fullft/{priming,matched}-force-fullft-10000-seed0/{2000,2500,10000}.
+
+| Checkpoint | Contents | Recovery |
+|---|---|---|
+| 2000 | Full model, action-side AdamW state, metadata, norm stats | Continue Bridge, retain moments and step counters |
+| 2500 | Full model, metadata, norm stats | Continue Adaptation, fresh AdamW and restarted LR |
+| 10000 | Full model, metadata, norm stats | Final evaluation; optional --save-optimizer |
+
+The trainer's default --resume auto selects the latest complete boundary
+and skips a validated final checkpoint. Restart the same launcher after
+an interruption. --resume 2000 or --resume 2500 explicitly selects an
+existing latest boundary; --resume none refuses an existing run.
+Each directory is published atomically only after all files are written.
+A tmp_<step> directory from an interrupted write must be inspected and
+archived before retrying; nothing is silently overwritten or deleted.
+No checkpoint from the earlier failed four-GPU run was saved. Resume only
+from the new two-rank protocol. Changes within a phase since its last
+completed boundary are lost. A dedicated phase seed and loader restart are
+used rather than trying to serialize a live multiprocess DataLoader.
+GPU occupancy can change during training; startup checks are not a
+reservation. If possible coordinate GPU access with other users.
 
 ## Serving
 

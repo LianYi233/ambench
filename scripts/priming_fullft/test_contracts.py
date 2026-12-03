@@ -2,9 +2,18 @@
 import unittest
 import torch
 from model import sample_sap_mask, freeze_vlm_update, action_side_parameter
+from run import next_phase, BOUNDARIES, phase_seed
 
 
 class TestActionFirst(unittest.TestCase):
+    def test_recovery_phase(self):
+        from types import SimpleNamespace
+        self.assertEqual(BOUNDARIES, (2000, 2500, 10000))
+        self.assertEqual([next_phase(s) for s in (0, *BOUNDARIES)],
+                         ["preparation", "bridge", "adaptation", "complete"])
+        cfg = SimpleNamespace(seed=0)
+        self.assertEqual([phase_seed(cfg, i) for i in range(3)], [0, 100000, 200000])
+
     def test_valid_mask(self):
         valid = torch.arange(50)[None] < torch.tensor([50, 37, 1])[:, None]
         mask = sample_sap_mask(valid)

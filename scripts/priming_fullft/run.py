@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import random
 from pathlib import Path
 import sys
 import time
@@ -35,6 +36,9 @@ ADAPT = 7500
 BASELINE = Path("/data1/wyn/chkpt/AMBench/pi05_am_bench_lemon_compliant_force_aware/"
                 "compliant-force-aware-fullft-10000-seed0/10000")
 VARIANTS = ("priming", "matched")
+BOUNDARIES = (PREPARATION, PREPARATION + BRIDGE, TOTAL)
+RECOVERY_VERSION = 1
+PHASE_SEEDS = (0, 100000, 200000)
 
 
 def require(condition, message):
@@ -93,9 +97,10 @@ def check_data(cfg, stats):
     print("[OK] Original Full-FT config and stats; image-free SAP targets match OpenPI.", flush=True)
 
 
-def load_model(cfg, device):
+def load_model(cfg, device, recovery=None):
     model = ActionFirstPi05(cfg.model).to(device)
-    safetensors.torch.load_model(model, str(Path(cfg.pytorch_weight_path) / "model.safetensors"), strict=True)
+    weights = (recovery if recovery is not None else Path(cfg.pytorch_weight_path)) / "model.safetensors"
+    safetensors.torch.load_model(model, str(weights), strict=True)
     require(all(p.requires_grad for p in model.parameters()),
             "Full-FT must not silently freeze any original parameters.")
     require(not any("prompt" in n for n, _ in model.named_parameters()),
@@ -113,14 +118,89 @@ def schedule(cfg, step):
     return cfg.lr_schedule.decay_lr + (peak - cfg.lr_schedule.decay_lr) * (1 + math.cos(math.pi * p)) / 2
 
 
-def checkpoint_path(cfg, args):
-    return Path(cfg.checkpoint_base_dir) / "priming_fullft" / f"{args.variant}-force-fullft-10000-seed0" / str(TOTAL)
+def checkpoint_path(cfg, args, step=TOTAL):
+    return Path(cfg.checkpoint_base_dir) / "priming_fullft" / f"{args.variant}-force-fullft-10000-seed0" / str(step)
 
 
 def seed_phase(seed, rank):
+    random.seed(seed + rank)
     torch.manual_seed(seed + rank)
     np.random.seed(seed + rank)
     torch.cuda.manual_seed_all(seed + rank)
+
+
+def phase_seed(cfg, phase):
+    return cfg.seed + PHASE_SEEDS[phase]
+
+
+def next_phase(step):
+    return {0: "preparation", PREPARATION: "bridge",
+            PREPARATION + BRIDGE: "adaptation", TOTAL: "complete"}[step]
+
+
+def checkpoint_identity(cfg, args, step, world):
+    return {
+        "recovery_version": RECOVERY_VERSION,
+        "method": "action_first_fullft", "variant": args.variant,
+        "global_step": step, "next_phase": next_phase(step),
+        "force_aware": True, "state_dim": 10, "dataset": DATASET_ID,
+        "seed": cfg.seed, "batch_size": cfg.batch_size, "world_size": world,
+        "action_horizon": 50, "action_dim": 32, "physical_action_dim": 8,
+        "stage_steps": [PREPARATION, BRIDGE, ADAPT],
+        "stage1_objective": "sap" if args.variant == "priming" else "conditional_flow",
+        "stage1_update_scope": "action_side_only",
+        "stage2_stage3_update_scope": "all_original_parameters",
+        "transition": "reset_restart", "transition_step": PREPARATION + BRIDGE,
+        "cpc": False, "prompt_parameters": 0,
+        "base_weights": str(Path(cfg.pytorch_weight_path).resolve()),
+        "reference_fullft_checkpoint": str(BASELINE),
+        "lr_schedule": dataclasses.asdict(cfg.lr_schedule),
+        "optimizer": dataclasses.asdict(cfg.optimizer),
+        "adamw_foreach": False,
+        "phase_seeds": [phase_seed(cfg, i) for i in range(3)],
+    }
+
+
+def validate_recovery(cfg, stats, args, step, world):
+    path = checkpoint_path(cfg, args, step)
+    manifest = json.loads((path / "action_first.json").read_text())
+    for key, value in checkpoint_identity(cfg, args, step, world).items():
+        require(manifest.get(key) == value,
+                f"Recovery mismatch at {path}: {key}={manifest.get(key)!r}; expected {value!r}")
+    require((path / "model.safetensors").is_file() and (path / "metadata.pt").is_file(),
+            f"Incomplete checkpoint: {path}")
+    if step == PREPARATION:
+        require(manifest.get("optimizer_saved") is True and (path / "optimizer.pt").is_file(),
+                f"Missing preparation AdamW state: {path}")
+    saved_stats = validate_stats(path / "assets" / DATASET_ID)
+    for key in ("state", "actions"):
+        for field in ("mean", "std", "q01", "q99"):
+            np.testing.assert_array_equal(getattr(saved_stats[key], field), getattr(stats[key], field),
+                                          err_msg=f"Recovery normalization mismatch: {key}.{field}")
+    return path, manifest
+
+
+def select_recovery(cfg, stats, args, world):
+    existing = [s for s in BOUNDARIES if checkpoint_path(cfg, args, s).exists()]
+    # A crashed write is never accepted as a checkpoint, and is never removed
+    # automatically. Preserve it for inspection before restarting.
+    for s in BOUNDARIES:
+        target = checkpoint_path(cfg, args, s)
+        tmp = target.with_name("tmp_" + target.name)
+        require(not tmp.exists(), f"Incomplete checkpoint write: {tmp}. Inspect and archive it before retrying.")
+    if args.resume == "none":
+        require(not existing, f"Run already contains checkpoints {existing}; use --resume auto.")
+        return 0, None
+    if args.resume == "auto":
+        if not existing:
+            return 0, None
+        step = max(existing)
+    else:
+        step = int(args.resume)
+        require(step in existing, f"Requested checkpoint {step} does not exist.")
+        require(step == max(existing), f"Later checkpoints exist {existing}; use --resume auto.")
+    path, _ = validate_recovery(cfg, stats, args, step, world)
+    return step, path
 
 
 def sap_batches(cfg, stats, world, rank):
@@ -138,48 +218,52 @@ def sap_batches(cfg, stats, world, rank):
         epoch += 1
 
 
-def flow_batches(cfg, device):
-    loader = data_loader.create_data_loader(cfg, framework="pytorch", shuffle=True)
-    for obs, actions in loader:
+def flow_batches(cfg, device, world, rank, seed):
+    # Preserve OpenPI's actual data transformations, batching and worker
+    # settings. Explicitly seed DistributedSampler as the upstream loader
+    # otherwise uses seed=0 for every new distributed iterator.
+    dc = cfg.data.create(cfg.assets_dirs, cfg.model)
+    ds = data_loader.create_torch_dataset(dc, cfg.model.action_horizon, cfg.model)
+    ds = data_loader.transform_dataset(ds, dc)
+    sampler = torch.utils.data.DistributedSampler(
+        ds, num_replicas=world, rank=rank, shuffle=True, seed=seed, drop_last=True)
+    loader = data_loader.TorchDataLoader(
+        ds, local_batch_size=cfg.batch_size // world, sampler=sampler,
+        num_workers=cfg.num_workers, seed=seed + rank, framework="pytorch")
+    # Keep the upstream DataLoaderImpl observation construction. Each phase
+    # has a new stream, independent of whether a boundary was resumed.
+    for obs, actions in data_loader.DataLoaderImpl(dc, loader):
         obs = jax.tree.map(lambda x: x.to(device), obs)
         yield obs, actions.to(device, dtype=torch.float32)
 
 
-def save_final(cfg, stats, args, model, optim, action, vlm, elapsed, world):
-    target = checkpoint_path(cfg, args)
+def save_checkpoint(cfg, stats, args, model, optim, action, vlm, elapsed, world, step):
+    require(step in BOUNDARIES, f"Invalid checkpoint boundary: {step}")
+    target = checkpoint_path(cfg, args, step)
     tmp = target.with_name("tmp_" + target.name)
     require(not target.exists() and not tmp.exists(), f"Refusing to overwrite {target} or {tmp}")
     tmp.mkdir(parents=True)
-    # Identical key structure to the original OpenPI checkpoint. The stock
-    # inference implementation can load it without the training subclass.
+    print(f"[SAVING] step={step} -> {target}", flush=True)
+    # At 2000 the action-side AdamW moments are needed for Bridge. At
+    # 2500 all moments are deliberately reset in both resumed and continuous
+    # runs. Saving those stale moments would waste substantial disk space.
+    save_optimizer = step == PREPARATION or (step == TOTAL and args.save_optimizer)
     safetensors.torch.save_model(model, str(tmp / "model.safetensors"))
-    if args.save_optimizer:
+    if save_optimizer:
         torch.save(optim.state_dict(), tmp / "optimizer.pt")
     normalize.save(tmp / "assets" / DATASET_ID, stats)
-    torch.save({"global_step": TOTAL, "config": dataclasses.asdict(cfg),
+    torch.save({"global_step": step, "config": dataclasses.asdict(cfg),
                 "timestamp": time.time()}, tmp / "metadata.pt")
     a = sum(p.numel() for p in action)
     v = sum(p.numel() for p in vlm)
     manifest = {
-        "method": "action_first_fullft", "variant": args.variant,
-        "force_aware": True, "state_dim": 10, "dataset": DATASET_ID,
-        "global_step": TOTAL, "seed": cfg.seed, "batch_size": cfg.batch_size,
-        "action_horizon": 50, "action_dim": 32, "physical_action_dim": 8,
-        "stage_steps": [PREPARATION, BRIDGE, ADAPT],
-        "stage1_objective": "sap" if args.variant == "priming" else "conditional_flow",
-        "stage1_update_scope": "action_side_only",
-        "stage2_stage3_update_scope": "all_original_parameters",
-        "transition": "reset_restart", "transition_step": PREPARATION + BRIDGE,
-        "cpc": False, "prompt_parameters": 0,
+        **checkpoint_identity(cfg, args, step, world),
         "action_side_parameters": a, "vlm_parameters": v,
-        "total_parameters": a+v, "world_size": world,
-        "base_weights": str(Path(cfg.pytorch_weight_path).resolve()),
-        "reference_fullft_checkpoint": str(BASELINE),
-        "lr_schedule": dataclasses.asdict(cfg.lr_schedule),
-        "optimizer": dataclasses.asdict(cfg.optimizer),
-        "optimizer_saved": args.save_optimizer, "wall_time_s": elapsed,
+        "total_parameters": a+v, "optimizer_saved": save_optimizer,
+        "wall_time_s_this_invocation": elapsed,
     }
     (tmp / "action_first.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    # Atomic publication: a failed write leaves only tmp_<step>.
     tmp.rename(target)
     print(f"[SAVED] {target}", flush=True)
 
@@ -190,6 +274,8 @@ def train(cfg, stats, args, smoke=False):
     local = int(os.environ.get("LOCAL_RANK", "0"))
     require(torch.cuda.is_available(), "CUDA required.")
     require(cfg.batch_size % world == 0, "Global batch must divide by world size.")
+    # Same world size on both new experiments and on every recovery.
+    require(world == 2, "This run is configured for two A100s (GPU2,3), global batch=8.")
     device = torch.device("cuda", local)
     torch.cuda.set_device(device)
     if world > 1:
@@ -200,11 +286,14 @@ def train(cfg, stats, args, smoke=False):
         prepare, bridge, adapt = stage_steps
         total = sum(stage_steps)
         transition_at = prepare + bridge
-        target = checkpoint_path(cfg, args)
-        if not smoke:
-            require(not target.exists() and not target.with_name("tmp_" + target.name).exists(),
-                    f"Refusing to overwrite {target}")
-        model, action_params, vlm_params = load_model(cfg, device)
+        resume_step, recovery = (0, None) if smoke else select_recovery(cfg, stats, args, world)
+        if resume_step == TOTAL:
+            if rank == 0:
+                print(f"[ALREADY COMPLETE] {recovery}", flush=True)
+            return
+        if rank == 0 and recovery is not None:
+            print(f"[RESUME] {recovery}; next={next_phase(resume_step)}", flush=True)
+        model, action_params, vlm_params = load_model(cfg, device, recovery)
         a = sum(p.numel() for p in action_params)
         v = sum(p.numel() for p in vlm_params)
         model.train()
@@ -220,13 +309,34 @@ def train(cfg, stats, args, smoke=False):
             model.parameters(), lr=cfg.lr_schedule.peak_lr,
             betas=(cfg.optimizer.b1, cfg.optimizer.b2),
             eps=cfg.optimizer.eps, weight_decay=cfg.optimizer.weight_decay,
+            foreach=False,
         )
+        if resume_step == PREPARATION:
+            # CPU load first; load_state_dict places moments on the respective
+            # CUDA parameters. Preserve the pre-Bridge AdamW step counters.
+            saved_optim = torch.load(recovery / "optimizer.pt", map_location="cpu", weights_only=True)
+            optim.load_state_dict(saved_optim)
+            del saved_optim
+            require(len(optim.state) > 0 and all(p not in optim.state for p in vlm_params),
+                    "Preparation optimizer must contain action-side state only.")
+            require(all(g.get("foreach") is False for g in optim.param_groups),
+                    "Optimizer foreach mismatch.")
         print(f"[RANK {rank}] original_parameters={a+v:,}; action_side={a:,}; "
               f"vlm={v:,}; prompt_parameters=0; stage_steps={stage_steps}; "
               f"local_batch={cfg.batch_size//world}", flush=True)
         start = time.monotonic()
-        step = 0
+        step = resume_step
         clip = cfg.optimizer.clip_gradient_norm
+        def save_boundary():
+            if smoke:
+                return
+            if world > 1:
+                dist.barrier()
+            if rank == 0:
+                save_checkpoint(cfg, stats, args, model, optim, action_params, vlm_params,
+                                time.monotonic() - start, world, step)
+            if world > 1:
+                dist.barrier()
         # Same baseline clipping threshold in all phases for both variants.
         # No CPC or relative-update constraints.
         def update(obs, actions, valid, objective, stage, freeze):
@@ -263,34 +373,48 @@ def train(cfg, stats, args, smoke=False):
                       f"lr={lr:.3g} grad_norm={float(grad_norm):.4f} "
                       f"peak_GiB={torch.cuda.max_memory_allocated(device)/2**30:.2f}", flush=True)
 
-        # Stage I: matched variant has exactly the same action-side update
-        # scope, but uses ordinary multimodal full-flow conditioning.
-        if args.variant == "priming":
-            batches = sap_batches(cfg, stats, world, rank)
-            for _ in range(prepare):
-                actions, valid = next(batches)
-                update(None, actions.to(device), valid.to(device), "sap", "SAP", True)
-        else:
-            batches = flow_batches(cfg, device)
-            for _ in range(prepare):
+        # Stage I: matched conditional preparation vs image-free SAP.
+        if step == 0:
+            seed_phase(phase_seed(cfg, 0), rank)
+            if args.variant == "priming":
+                batches = sap_batches(cfg, stats, world, rank)
+                for _ in range(prepare):
+                    actions, valid = next(batches)
+                    update(None, actions.to(device), valid.to(device), "sap", "SAP", True)
+            else:
+                batches = flow_batches(cfg, device, world, rank, phase_seed(cfg, 0))
+                for _ in range(prepare):
+                    obs, actions = next(batches)
+                    update(obs, actions, None, "flow", "MATCHED_CONDITIONAL_PREP", True)
+            batches.close()
+            del batches, actions
+            require(step == prepare, "Wrong preparation boundary.")
+            save_boundary()
+        # Restart both phase RNG and input stream identically on normal
+        # execution and recovery. This deliberately uses a new data stream
+        # for Adaptation instead of carrying the Bridge iterator across it.
+        if step == prepare:
+            torch.cuda.empty_cache()
+            seed_phase(phase_seed(cfg, 1), rank)
+            if rank == 0:
+                print(f"[BRIDGE START] step={step}: all original parameters eligible for update", flush=True)
+            batches = flow_batches(cfg, device, world, rank, phase_seed(cfg, 1))
+            for _ in range(bridge):
                 obs, actions = next(batches)
-                update(obs, actions, None, "flow", "MATCHED_CONDITIONAL_PREP", True)
-        batches.close()
-        del batches, actions
-        # The same Stage-II data/noise seed in both arms, independent of
-        # Stage-I random-number consumption. Preserve AdamW action moments
-        # during Bridge, reset all moments and LR before Adaptation.
-        seed_phase(cfg.seed + 100000, rank)
-        if rank == 0:
-            print(f"[BRIDGE START] step={step}: all original parameters eligible for update", flush=True)
-        batches = flow_batches(cfg, device)
-        for _ in range(bridge):
-            obs, actions = next(batches)
-            update(obs, actions, None, "flow", "BRIDGE", False)
-        require(step == transition_at, "Wrong bridge boundary.")
+                update(obs, actions, None, "flow", "BRIDGE", False)
+            batches.close()
+            del batches
+            require(step == transition_at, "Wrong bridge boundary.")
+            optim.state.clear()
+            optim.zero_grad(set_to_none=True)
+            save_boundary()
+        require(step == transition_at, "Expected Adaptation boundary.")
         optim.state.clear()
+        torch.cuda.empty_cache()
+        seed_phase(phase_seed(cfg, 2), rank)
         if rank == 0:
             print(f"[TRANSITION] step={step}: AdamW reset + LR restart", flush=True)
+        batches = flow_batches(cfg, device, world, rank, phase_seed(cfg, 2))
         for _ in range(adapt):
             obs, actions = next(batches)
             update(obs, actions, None, "flow", "ADAPT", False)
@@ -306,8 +430,8 @@ def train(cfg, stats, args, smoke=False):
             require(pred.shape == actions.shape and bool(torch.isfinite(pred).all()), "Cached inference failed.")
             if rank == 0:
                 print("[OK] Full-FT stage updates, frozen preparation, optimizer transition, original inference.", flush=True)
-        elif rank == 0:
-            save_final(cfg, stats, args, model, optim, action_params, vlm_params, time.monotonic() - start, world)
+        else:
+            save_boundary()
         if world > 1:
             dist.barrier()
     finally:
@@ -344,8 +468,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("command", choices=("check", "smoke", "train", "serve"))
     p.add_argument("--variant", choices=VARIANTS, default="priming")
+    p.add_argument("--resume", choices=("none", "auto", "2000", "2500"), default="auto",
+                   help="Resume from latest completed boundary or the specified boundary; none refuses existing runs.")
     p.add_argument("--save-optimizer", action="store_true",
-                   help="Also save final AdamW state (large); no intermediate snapshots.")
+                   help="Also save final AdamW state (large). Step 2000 always saves AdamW state.")
     p.add_argument("--checkpoint")
     p.add_argument("--port", type=int, default=8008)
     p.add_argument("--device", default="cuda:0")
