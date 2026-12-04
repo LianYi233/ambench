@@ -116,20 +116,43 @@ used rather than trying to serialize a live multiprocess DataLoader.
 GPU occupancy can change during training; startup checks are not a
 reservation. If possible coordinate GPU access with other users.
 
-## Serving
+## Serving and closed-loop evaluation
+
+On the A100, check that training has stopped and both final checkpoints
+exist. Start the services in separate tmux sessions:
 
 ```bash
-CUDA_VISIBLE_DEVICES=3 python -u ../../scripts/priming_fullft/run.py serve --variant priming --port 8008
-CUDA_VISIBLE_DEVICES=2 python -u ../../scripts/priming_fullft/run.py serve --variant matched --port 8009
+cd ~/ambench
+tmux new-session -d -s serve-fullft-priming "bash $HOME/ambench/scripts/priming_fullft/serve_gpu23.sh priming"
+tmux new-session -d -s serve-fullft-matched "bash $HOME/ambench/scripts/priming_fullft/serve_gpu23.sh matched"
 ```
 
-Run in separate terminals or tmux sessions. Stock OpenPI inference loads
-the original full checkpoint, no prompts. For testing use the prior
-force-aware evaluator with 30 episodes, seeds 2000-2029, H25, 20Hz,
-compliant K5000 D10, same strict success, GPU0 on 4090. Use distinct output
-directories and verify the full checkpoint path and method in server
-metadata. The previous prompt-only evaluation launcher expects different
-metadata and MUST NOT be used unchanged.
+The scripts use GPU3:8008 (priming) and GPU2:8009 (matched), and load
+the original full model.safetensors via stock OpenPI. They do not touch
+GPU0/1. On the 4090 checkout priming_fullft, keep the existing environment,
+and create SSH forwards (local 18008/18009 -> remote 8008/8009):
+
+```bash
+cd ~/AMBench/ambench
+source ~/AMBench/activate_ambench.sh
+ssh -fN -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6 \
+  -L 127.0.0.1:18008:127.0.0.1:8008 \
+  -L 127.0.0.1:18009:127.0.0.1:8009 wyn@166.111.72.215
+python -u scripts/priming_fullft/eval_resume.py --check-only
+set -o pipefail
+python -u scripts/priming_fullft/eval_resume.py 2>&1 | tee -a ~/AMBench/logs/eval_actionfirst_fullft.log
+```
+
+Same 30 episodes, seeds 2000-2029, H25, 20Hz, compliant K5000 D10,
+strict success, GPU0 on 4090, EE and scene videos. The new launcher checks
+actual checkpoint identity, method, parameter count, two-rank training
+protocol, phase objectives, and zero prompt parameters. It resumes only
+from finalized summaries and preserves each attempt, records failure
+types, and writes combined and paired results. Only network interruptions
+with finalized summaries are retried automatically. For an SSH outage,
+repair the tunnel and restart the same command; inspect unfinalized runs
+before moving them outside the scan pattern. Do not use the previous
+prompt-only eval launcher. With --variants priming only one model is needed.
 
 ## Verification
 
