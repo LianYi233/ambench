@@ -10,7 +10,7 @@ from isaaclab.app import AppLauncher
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--plan", type=Path, required=True)
 parser.add_argument("--group", required=True, choices=["motion"] + [
-    a+"-"+b for a in ("near","mid","far") for b in ("fixed","floating")])
+    a+"-"+b for a in ("near","mid","far") for b in ("fixed","floating","compensated")])
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 os.environ.update({"AMBENCH_LEMON_CONTACT_MODEL": "compliant",
@@ -213,7 +213,7 @@ def summarize(rows, case, start_fruit):
     return result
 
 
-def run_case(env, fk, case, folder, plan_sha):
+def run_case(env, fk, case, folder, plan_sha, protocol="intrinsic-coupling-v1"):
     folder.mkdir(parents=True,exist_ok=True)
     summary = folder/"summary.json"
     if summary.exists():
@@ -245,17 +245,33 @@ def run_case(env, fk, case, folder, plan_sha):
         require(np.all(knots>=limits[:,0]-1e-5) and np.all(knots<=limits[:,1]+1e-5),
                 f"Simulator joint limits violate planned path: {s['phase']}")
     rows = []
+    compensation = None
+    if case.get("control_mode") == "compensated":
+        require(protocol == "graspability-v2" and case["base_mode"] == "floating",
+                "Compensation must be a v2 floating-base intervention")
+        from compensate import BaseCompensator
+        compensation = BaseCompensator(fk, limits[:,0], limits[:,1], q0)
     for i,(phase,q,grip) in enumerate(samples(case["segments"]),1):
         require(app.is_running(), "Simulator stopped")
         # Public ABSOLUTE_BASE_JOINTS representation: base xyz, wxyz, 4 arm joints, grip.
-        action = torch.tensor(np.r_[base,[1,0,0,0],q,grip],
+        q_cmd = q
+        if compensation is not None:
+            b = array(env.robot.data.body_link_state_w[0,env.base_link_idx])
+            q_cmd = compensation.command(q, base, b[:3], b[3:7], phase)
+        action = torch.tensor(np.r_[base,[1,0,0,0],q_cmd,grip],
                               dtype=torch.float32,device=env.device).unsqueeze(0)
         _,_,terminated,truncated,info=env.step(action)
         require(not bool(terminated[0]) and not bool(truncated[0]),
                 f"Unexpected autoreset at step {i}")
         row = read_state(env,fk,q,base,phase,i*DT,grip,info)
+        if protocol == "graspability-v2":
+            put(row, "q_cmd", q_cmd)
+            row["correction_norm_rad"] = float(np.linalg.norm(q_cmd-q))
         rows.append(row)
     result = summarize(rows,case,fruit)
+    if protocol == "graspability-v2":
+        from grasp_metrics import extra_metrics
+        result.update(extra_metrics(rows,case,fk))
     if case["base_mode"]=="fixed":
         require(max(r["base_pos_error_m"] for r in rows)<0.002 and
                 max(r["base_angle_error_deg"] for r in rows)<0.5,
@@ -270,7 +286,7 @@ def run_case(env, fk, case, folder, plan_sha):
         w.writeheader()
         w.writerows(rows)
     temp.replace(folder/"trajectory.csv")
-    result.update({"plan_sha256":plan_sha, "protocol":"intrinsic-coupling-v1",
+    result.update({"plan_sha256":plan_sha, "protocol":protocol,
                    "sim_fixed_base":bool(env.robot.is_fixed_base)})
     write_json(summary,result)
     print("[RESULT]",case["id"],
@@ -281,7 +297,7 @@ def run_case(env, fk, case, folder, plan_sha):
 
 def main():
     plan = json.loads(args.plan.read_text())
-    require(plan["protocol"]=="intrinsic-coupling-v1" and
+    require(plan["protocol"] in ("intrinsic-coupling-v1","graspability-v2") and
             plan["urdf_sha256"]==digest(URDF),"Plan/URDF identity mismatch")
     cases=[c for c in plan["cases"] if c["group"]==args.group]
     require(bool(cases),"Empty group")
@@ -295,7 +311,7 @@ def main():
     try:
         with torch.inference_mode():
             for case in cases:
-                run_case(env,fk,case,args.plan.parent/"trials"/case["id"],sha)
+                run_case(env,fk,case,args.plan.parent/"trials"/case["id"],sha,plan["protocol"])
     finally:
         env.close()
 
