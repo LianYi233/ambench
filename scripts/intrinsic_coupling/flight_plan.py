@@ -26,13 +26,14 @@ ALIGN_S=0.1
 def source_hashes():
     root=Path(__file__).parent
     return {name:digest(root/name) for name in
-            ("plan.py","run.py","grasp_metrics.py","correction_v3.py","metrics_v3.py","flight_plan.py","flight_analyze.py")}
+            ("plan.py","run.py","grasp_metrics.py","grasp_analyze.py","correction_v3.py","metrics_v3.py","flight_plan.py","flight_analyze.py")}
 
 
 def read_complete(path):
     path=Path(path)
     p=json.loads(path.read_text())
     require(p["protocol"]==PROTOCOL and p["urdf_sha256"]==digest(URDF),"Wrong protocol/URDF")
+    require(p["source_sha256"]==source_hashes(),"V3 source differs from locked plan")
     sha=digest(path)
     rows=[];missing=[]
     for c in p["cases"]:

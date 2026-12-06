@@ -215,6 +215,9 @@ def main():
         # selectively sampled boundaries.
         result["primary_dynamic_minus_static_abs_z_mm"]=blocked_diff(pairs,"dynamic","static","close_abs_tracking_z_mm")
         result["dynamic_minus_static_outcome_mismatch_pp"]=blocked_diff(challenge,"dynamic","static","disagrees_with_fixed",100)
+        result["dynamic_minus_static_grasp_rate"]=contrast(pairs,"dynamic","static")
+        result["dynamic_minus_floating_grasp_rate"]=contrast(pairs,"dynamic","floating")
+        result["static_minus_floating_grasp_rate"]=contrast(pairs,"static","floating")
         result["dynamic_minus_floating_abs_z_mm"]=blocked_diff(pairs,"dynamic","floating","close_abs_tracking_z_mm")
         result["static_minus_floating_abs_z_mm"]=blocked_diff(pairs,"static","floating","close_abs_tracking_z_mm")
         plot_correction(rows,summary,out)

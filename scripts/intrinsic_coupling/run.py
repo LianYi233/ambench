@@ -318,6 +318,10 @@ def main():
     plan = json.loads(args.plan.read_text())
     require(plan["protocol"] in ("intrinsic-coupling-v1","graspability-v2","flight-grasp-error-v3") and
             plan["urdf_sha256"]==digest(URDF),"Plan/URDF identity mismatch")
+    if plan["protocol"] == "flight-grasp-error-v3":
+        from flight_plan import source_hashes
+        require(plan["source_sha256"]==source_hashes(),
+                "V3 source differs from locked plan; use matching code/new output root")
     cases=[c for c in plan["cases"] if c["group"]==args.group]
     require(bool(cases),"Empty group")
     require(all(c["base"]==cases[0]["base"] and
