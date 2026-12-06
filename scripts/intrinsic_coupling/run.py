@@ -10,7 +10,7 @@ from isaaclab.app import AppLauncher
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--plan", type=Path, required=True)
 parser.add_argument("--group", required=True, choices=["motion"] + [
-    a+"-"+b for a in ("near","mid","far") for b in ("fixed","floating","compensated")])
+    a+"-"+b for a in ("near","mid","far") for b in ("fixed","floating","compensated","static","dynamic")])
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 os.environ.update({"AMBENCH_LEMON_CONTACT_MODEL": "compliant",
@@ -251,6 +251,14 @@ def run_case(env, fk, case, folder, plan_sha, protocol="intrinsic-coupling-v1"):
                 "Compensation must be a v2 floating-base intervention")
         from compensate import BaseCompensator
         compensation = BaseCompensator(fk, limits[:,0], limits[:,1], q0)
+    if protocol == "flight-grasp-error-v3":
+        mode = case["control_mode"]
+        require(mode in ("fixed","floating","static","dynamic"), "Unknown v3 control mode")
+        require(case["base_mode"] == ("fixed" if mode=="fixed" else "floating"),
+                "Wrong v3 base topology")
+        if mode in ("static","dynamic"):
+            from correction_v3 import VerticalCorrection
+            compensation = VerticalCorrection(fk, limits[:,0], limits[:,1], q0, mode)
     for i,(phase,q,grip) in enumerate(samples(case["segments"]),1):
         require(app.is_running(), "Simulator stopped")
         # Public ABSOLUTE_BASE_JOINTS representation: base xyz, wxyz, 4 arm joints, grip.
@@ -264,14 +272,25 @@ def run_case(env, fk, case, folder, plan_sha, protocol="intrinsic-coupling-v1"):
         require(not bool(terminated[0]) and not bool(truncated[0]),
                 f"Unexpected autoreset at step {i}")
         row = read_state(env,fk,q,base,phase,i*DT,grip,info)
-        if protocol == "graspability-v2":
+        if protocol in ("graspability-v2","flight-grasp-error-v3"):
             put(row, "q_cmd", q_cmd)
             row["correction_norm_rad"] = float(np.linalg.norm(q_cmd-q))
+        if protocol == "flight-grasp-error-v3":
+            p_cmd,_ = fk.fk(q_cmd)
+            p_ref,_ = fk.fk(q)
+            row["requested_correction_mm"] = float(compensation.requested_mm if compensation else 0.0)
+            row["applied_command_z_mm"] = float(1000*(p_cmd[2]-p_ref[2]))
+            row["command_limited"] = int(bool(compensation and compensation.limited))
+            row["actual_joint_tracking_rmse_rad"] = float(np.sqrt(np.mean(
+                (array(env.robot.data.joint_pos[0,env.arm_joint_ids])-q_cmd)**2)))
         rows.append(row)
     result = summarize(rows,case,fruit)
-    if protocol == "graspability-v2":
+    if protocol in ("graspability-v2","flight-grasp-error-v3"):
         from grasp_metrics import extra_metrics
         result.update(extra_metrics(rows,case,fk))
+    if protocol == "flight-grasp-error-v3":
+        from metrics_v3 import v3_metrics
+        result.update(v3_metrics(rows,case,fk))
     if case["base_mode"]=="fixed":
         require(max(r["base_pos_error_m"] for r in rows)<0.002 and
                 max(r["base_angle_error_deg"] for r in rows)<0.5,
@@ -297,7 +316,7 @@ def run_case(env, fk, case, folder, plan_sha, protocol="intrinsic-coupling-v1"):
 
 def main():
     plan = json.loads(args.plan.read_text())
-    require(plan["protocol"] in ("intrinsic-coupling-v1","graspability-v2") and
+    require(plan["protocol"] in ("intrinsic-coupling-v1","graspability-v2","flight-grasp-error-v3") and
             plan["urdf_sha256"]==digest(URDF),"Plan/URDF identity mismatch")
     cases=[c for c in plan["cases"] if c["group"]==args.group]
     require(bool(cases),"Empty group")
