@@ -297,13 +297,15 @@ def run_case(env,fk,geom,fingers,fruit_offset,case,folder,plan_sha,gate):
         require(np.max(abs(q_actual-q0))<.005,"Initial arm mismatch")
         require(np.linalg.norm(ee[:3]-(base+p))<.01 and ang_deg(ee[3:7],r.as_quat()[[3,0,1,2]])<3,"URDF/USD frame mismatch")
         st=array(env.robot.data.body_link_state_w[0,fingers])
-        _,actual_center=geom.actual(st)
+        actual_pads,actual_center=geom.actual(st)
         # Independent runtime check of the measured pad reference using the
         # two prismatic joint positions and the actual ee link transform.
         width_j=array(env.robot.data.joint_pos[0,env.gripper_joint_ids])
         R=Rotation.from_quat(ee[3:7][[1,2,3,0]])
-        local=np.mean(geom.joint_origin+geom.local+geom.joint_axis*width_j[:,None],axis=0)
-        require(np.linalg.norm(actual_center-(ee[:3]+R.apply(local)))<.003,"Actual finger geometry frame mismatch")
+        local=geom.joint_origin+geom.local+geom.joint_axis*width_j[:,None]
+        expected_pads=ee[:3]+R.apply(local)
+        require(np.max(np.linalg.norm(actual_pads-expected_pads,axis=1))<.003,
+                f"Actual finger geometry frame mismatch {actual_pads} vs {expected_pads}")
         if mode=="dynamic_z":
             correction=VerticalCorrection(fk,limits[:,0],limits[:,1],q0,"dynamic")
         elif mode.startswith("center"):
@@ -422,6 +424,7 @@ def main():
                 and c["base_mode"]==cases[0]["base_mode"] for c in cases),"Mixed initial configuration")
     fk=ArmFK();geom=GripGeometry()
     require(plan["geometry"]==geom.meta,"Finger mesh changed")
+    plan_sha=digest(args.plan)
     env=create_env(cases[0])
     try:
         require(tuple(env.cfg.robot_profile.robot.gripper.joint_names)==JOINT_NAMES,"Unexpected gripper joint order")
@@ -430,7 +433,7 @@ def main():
         print("[GEOMETRY]",geo,flush=True)
         with torch.inference_mode():
             for c in cases:
-                run_case(env,fk,geom,fingers,fruit_offset,c,args.plan.parent/"trials"/c["id"],digest(args.plan),plan["gate"])
+                run_case(env,fk,geom,fingers,fruit_offset,c,args.plan.parent/"trials"/c["id"],plan_sha,plan["gate"])
     finally:env.close()
 
 

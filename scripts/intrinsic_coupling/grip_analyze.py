@@ -19,11 +19,12 @@ def load(plan_path):
     p=json.loads(plan_path.read_text())
     require(p["protocol"]==PROTOCOL and p["source_sha256"]==hashes(),"Plan/source mismatch")
     rows=[]
+    plan_sha=digest(plan_path)
     for c in p["cases"]:
         f=plan_path.parent/"trials"/c["id"]/"summary.json"
         require(f.is_file(),f"Missing trial {c['id']}")
         r=json.loads(f.read_text())
-        require(r["id"]==c["id"] and r["plan_sha256"]==digest(plan_path),"Trial identity mismatch")
+        require(r["id"]==c["id"] and r["plan_sha256"]==plan_sha,"Trial identity mismatch")
         for k in ("level","speed","offset_mm","seed","control_mode","base_mode","fruit_z"):
             require(r[k]==c[k],f"Mismatched trial {k}")
         if r["status"]=="VALID":require((f.parent/"trajectory.csv").is_file(),"Missing trace")
@@ -72,6 +73,9 @@ def aggregate(rows):
            "last_abs_center_fruit_z_mm":float(np.mean([abs(r["last_close_center_fruit_z_mm"]) for r in rr])),
            "retry_rate":float(np.mean([r["retry_count"]>0 for r in rr])),
            "mean_retries":float(np.mean([r["retry_count"] for r in rr])),
+           "retry_retained_count":sum(r["retained_grasp"] for r in rr if r["retry_count"]>0),
+           "first_gate_accept_count":sum(r["attempts"][0]["accepted"] for r in rr),
+           "last_gate_accept_count":sum(r["attempts"][-1]["accepted"] for r in rr),
            "abort_count":sum(not r["pull_executed"] for r in rr),
            "mean_elapsed_s":float(np.mean([r["elapsed_s"] for r in rr]))}
         result.append(d)
@@ -169,6 +173,11 @@ def main():
           ("retry_vs_no_retry","center_retry","center_pose","retained_grasp",100.),
           ("same_height_retry","center_repeat","center_pose","retained_grasp",100.)):
         comparisons[name]=comparison(pairs,a_mode,b_mode,metric,scale)
+    by_sign={}
+    for sign,label in ((-1,"negative"),(0,"nominal"),(1,"positive")):
+        sub=[m for m in pairs if np.sign(m["fixed"]["offset_mm"])==sign]
+        by_sign[label]={"n_pairs":len(sub),"modes":aggregate([r for m in sub for r in m.values()]),
+            "retry_vs_repeat":comparison(sub,"center_retry","center_repeat","retained_grasp",100.)}
     cells=[]
     for key in sorted({(r["level"],r["speed"],r["offset_mm"]) for r in valid}):
         rr=[r for r in valid if (r["level"],r["speed"],r["offset_mm"])==key]
@@ -177,7 +186,7 @@ def main():
     result={"protocol":PROTOCOL,"stage":plan["stage"],"gate":plan["gate"],
             "total_attempted_cases":len(rows),"complete_valid_pairs":len(pairs),
             "excluded_pairs":invalid,"initialization_rejections":sum(sum(x["status"]!="ok" for x in r["init_attempts"]) for r in rows),
-            "modes":summary,"cells":cells,"paired_contrasts":comparisons,
+            "modes":summary,"cells":cells,"by_bias_sign":by_sign,"paired_contrasts":comparisons,
             "interpretation":"Primary success: original latched strict grasp AND final bilateral hold AND >=20 mm final pullback AND pull executed. Original strict grasp is also reported. Geometry is a pad/bounding-box proxy, not observed contact locations. Calibration/smoke are not held-out efficacy evidence."}
     write_json(out/"grip_center_summary.json",result)
     plots(summary,valid,out)
