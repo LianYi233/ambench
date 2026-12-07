@@ -95,3 +95,17 @@ mode_summary.csv, paired_summary.csv, cell_summary.csv,
 grip_center_overview.{png,pdf}, grip_contact_relation.png.
 Offline tests and Isaac runtime checks must pass locally; no physical
 robot controller deployment or VLA integration yet.
+
+## Troubleshooting missing trial after Isaac initialization
+
+The launcher checks a group completion marker and each planned summary before
+continuing; Kit returning zero is not sufficient. Python exceptions are flushed
+and saved to logs/GROUP-failure.txt before simulator cleanup. Inspect the
+[GEOMETRY START], [COLLIDER BOUNDS m] and [FINGER GEOMETRY] messages.
+Run one group first using:
+
+    GRIP_GROUP=far-center_pose bash scripts/intrinsic_coupling/grip_launch.sh smoke
+
+After updating source, preserve/rename the previous smoke directory or use a
+fresh result root; source hashes are deliberately strict. A genuine USD/URDF
+geometry mismatch remains a hard error, not a silently relaxed check.

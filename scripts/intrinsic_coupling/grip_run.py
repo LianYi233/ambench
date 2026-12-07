@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
+import traceback
 from pathlib import Path
 from isaaclab.app import AppLauncher
 
@@ -180,18 +182,45 @@ from correction_v3 import VerticalCorrection
 
 
 def collision_bounds(stage,body):
-    """USD collision-geometry bounding box in rigid-link coordinates."""
-    from pxr import Usd,UsdGeom,UsdPhysics
-    cache=UsdGeom.BBoxCache(Usd.TimeCode.Default(),
-         [UsdGeom.Tokens.default_,UsdGeom.Tokens.proxy,UsdGeom.Tokens.render,UsdGeom.Tokens.guide],
-         useExtentsHint=False)
-    bounds=[]
+    """Measure the composed collision geometry in the actual rigid-link frame.
+
+    For mesh colliders transform the real mesh vertices directly. This avoids
+    an oversized rotated bounding box and stale/missing authored extents.
+    Other collider types retain the USD relative-bound fallback.
+    """
+    from pxr import Gf,Usd,UsdGeom,UsdPhysics
+    require(body.IsValid(),"Invalid rigid body")
+    time=Usd.TimeCode.Default()
+    xforms=UsdGeom.XformCache(time)
+    body_inv=xforms.GetLocalToWorldTransform(body).GetInverse()
+    scale=float(UsdGeom.GetStageMetersPerUnit(stage))
+    require(np.isfinite(scale) and scale>0,"Invalid USD stage units")
+    bounds=[];colliders=[]
     for prim in Usd.PrimRange(body,Usd.TraverseInstanceProxies()):
-        if prim.HasAPI(UsdPhysics.CollisionAPI) and prim.IsA(UsdGeom.Boundable):
-            b=cache.ComputeRelativeBound(prim,body).ComputeAlignedRange()
-            if not b.IsEmpty():
-                bounds.append(np.array([list(b.GetMin()),list(b.GetMax())],dtype=float))
-    require(bool(bounds),f"No collision bounds under {body.GetPath()}")
+        if not prim.HasAPI(UsdPhysics.CollisionAPI):
+            continue
+        colliders.append(str(prim.GetPath()))
+        print("[COLLIDER]",prim.GetPath(),"type=",prim.GetTypeName(),
+              "meters_per_unit=",scale,flush=True)
+        if prim.IsA(UsdGeom.Mesh):
+            points=UsdGeom.Mesh(prim).GetPointsAttr().Get(time)
+            require(points is not None and len(points)>0,
+                    f"No mesh vertices: {prim.GetPath()}")
+            transform=xforms.GetLocalToWorldTransform(prim)*body_inv
+            vertices=np.asarray([list(transform.Transform(Gf.Vec3d(float(v[0]),float(v[1]),float(v[2]))))
+                                 for v in points],dtype=float)*scale
+            require(np.isfinite(vertices).all(),f"Nonfinite geometry: {prim.GetPath()}")
+            b=np.stack((vertices.min(axis=0),vertices.max(axis=0)))
+        else:
+            cache=UsdGeom.BBoxCache(time,
+                  [UsdGeom.Tokens.default_,UsdGeom.Tokens.proxy,UsdGeom.Tokens.render,UsdGeom.Tokens.guide],
+                  useExtentsHint=False)
+            aligned=cache.ComputeRelativeBound(prim,body).ComputeAlignedRange()
+            require(not aligned.IsEmpty(),f"Empty collider bounds: {prim.GetPath()}")
+            b=np.asarray([list(aligned.GetMin()),list(aligned.GetMax())],dtype=float)*scale
+        print("[COLLIDER BOUNDS m]",prim.GetPath(),b.tolist(),flush=True)
+        bounds.append(b)
+    require(bool(bounds),f"No collision geometry under {body.GetPath()}; found {colliders}")
     return np.array([np.min([b[0] for b in bounds],axis=0),np.max([b[1] for b in bounds],axis=0)])
 
 
@@ -200,6 +229,7 @@ def geometry_check(env,geom):
     stage=env.scene.stage
     root=stage.GetPrimAtPath("/World/envs/env_0/Robot")
     names=list(env.robot.body_names)
+    print("[GEOMETRY START] robot body names:",names,flush=True)
     indices=[];metadata=[]
     for i,name in enumerate(FINGER_NAMES):
         require(names.count(name)==1,f"Cannot resolve actual rigid link {name}")
@@ -207,12 +237,14 @@ def geometry_check(env,geom):
         matches=[p for p in Usd.PrimRange(root) if p.GetName()==name and p.HasAPI(UsdPhysics.RigidBodyAPI)]
         require(len(matches)==1,f"Cannot resolve USD rigid link {name}")
         bounds=collision_bounds(stage,matches[0])
+        print("[FINGER GEOMETRY]",name,"USD",bounds.tolist(),"URDF",geom.bounds[i].tolist(),flush=True)
         require(np.max(abs(bounds-geom.bounds[i]))<.006,
                 f"USD/URDF finger collision geometry mismatch {name}: {bounds} vs {geom.bounds[i]}")
         metadata.append({"link":name,"usd_collision_bounds_local_m":bounds.tolist(),
                          "pad_local_m":geom.local[i].tolist()})
     fruit=stage.GetPrimAtPath("/World/envs/env_0/lemon/lemon_01")
     require(fruit.IsValid(),"Missing lemon rigid body")
+    print("[FRUIT GEOMETRY START]",fruit.GetPath(),flush=True)
     fb=collision_bounds(stage,fruit)
     require(np.isfinite(fb).all() and np.all(fb[1]>fb[0]),"Invalid fruit geometry")
     return indices,fb.mean(axis=0),{"fingers":metadata,"fruit_collision_bounds_local_m":fb.tolist(),
@@ -414,29 +446,66 @@ def run_case(env,fk,geom,fingers,fruit_offset,case,folder,plan_sha,gate):
           f"gate={gates[-1]['accepted']} shift={shift}",flush=True)
 
 
-def main():
-    plan=json.loads(args.plan.read_text())
-    require(plan["protocol"]==PROTOCOL and plan["urdf_sha256"]==digest(URDF)
-            and plan["source_sha256"]==hashes(),"Plan/source mismatch")
-    cases=[c for c in plan["cases"] if c["group"]==args.group]
-    require(bool(cases),"Empty group")
-    require(all(c["base"]==cases[0]["base"] and c["q0"]==cases[0]["q0"]
-                and c["base_mode"]==cases[0]["base_mode"] for c in cases),"Mixed initial configuration")
-    fk=ArmFK();geom=GripGeometry()
-    require(plan["geometry"]==geom.meta,"Finger mesh changed")
-    plan_sha=digest(args.plan)
-    env=create_env(cases[0])
+def record_failure():
+    """Flush the actual Python error before Isaac's cleanup can exit the process."""
+    detail=traceback.format_exc()
+    print("[FATAL GRIP RUN]",args.group,detail,file=sys.stderr,flush=True)
     try:
+        logdir=args.plan.parent/"logs"
+        logdir.mkdir(parents=True,exist_ok=True)
+        (logdir/(args.group+"-failure.txt")).write_text(detail)
+    except Exception as e:
+        print("[FAILURE LOG ERROR]",repr(e),file=sys.stderr,flush=True)
+
+
+def main():
+    logdir=args.plan.parent/"logs"
+    logdir.mkdir(parents=True,exist_ok=True)
+    marker=logdir/(args.group+"-complete.json")
+    marker.unlink(missing_ok=True)
+    (logdir/(args.group+"-failure.txt")).unlink(missing_ok=True)
+    env=None
+    try:
+        plan=json.loads(args.plan.read_text())
+        require(plan["protocol"]==PROTOCOL and plan["urdf_sha256"]==digest(URDF)
+                and plan["source_sha256"]==hashes(),"Plan/source mismatch")
+        cases=[c for c in plan["cases"] if c["group"]==args.group]
+        require(bool(cases),"Empty group")
+        require(all(c["base"]==cases[0]["base"] and c["q0"]==cases[0]["q0"]
+                    and c["base_mode"]==cases[0]["base_mode"] for c in cases),"Mixed initial configuration")
+        fk=ArmFK();geom=GripGeometry()
+        require(plan["geometry"]==geom.meta,"Finger mesh changed")
+        plan_sha=digest(args.plan)
+        print("[ENV CREATE]",args.group,"cases=",len(cases),flush=True)
+        env=create_env(cases[0])
+        print("[ENV READY] checking gripper joint names",flush=True)
         require(tuple(env.cfg.robot_profile.robot.gripper.joint_names)==JOINT_NAMES,"Unexpected gripper joint order")
         fingers,fruit_offset,geo=geometry_check(env,geom)
-        write_json(args.plan.parent/"logs"/(args.group+"-geometry.json"),geo)
+        write_json(logdir/(args.group+"-geometry.json"),geo)
         print("[GEOMETRY]",geo,flush=True)
         with torch.inference_mode():
             for c in cases:
+                print("[CASE START]",c["id"],flush=True)
                 run_case(env,fk,geom,fingers,fruit_offset,c,args.plan.parent/"trials"/c["id"],plan_sha,plan["gate"])
-    finally:env.close()
+        # Save before closing the simulator. The shell verifies both this
+        # marker and every summary, even when Kit exits with status zero.
+        write_json(marker,{"group":args.group,"plan_sha256":plan_sha,"case_count":len(cases)})
+        print("[GROUP COMPLETE]",args.group,len(cases),flush=True)
+    except BaseException:
+        record_failure()
+        raise
+    finally:
+        if env is not None:
+            env.close()
 
 
 if __name__=="__main__":
-    try:main()
-    finally:app.close()
+    try:
+        main()
+    except BaseException:
+        # Handles cleanup exceptions too; main records the primary error.
+        failure=args.plan.parent/"logs"/(args.group+"-failure.txt")
+        if not failure.exists():record_failure()
+        raise
+    finally:
+        app.close()
