@@ -4,7 +4,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE/../.."
 export CUDA_VISIBLE_DEVICES=0 CUDA_DEVICE_ORDER=PCI_BUS_ID JAX_PLATFORMS=cpu MPLBACKEND=Agg
 STAGE="${1:-response}"
-ROOT="${2:-$HOME/AMBench/outputs/intrinsic_coupling/active-grasp-agent-v1}"
+ROOT="${2:-$HOME/AMBench/outputs/intrinsic_coupling/cbag-v1}"
 MODE="${3:-run}"
 V4_ROOT="${V4_ROOT:-$HOME/AMBench/outputs/intrinsic_coupling/grip-center-feedback-v4}"
 V3_PLAN="${V3_PLAN:-$HOME/AMBench/outputs/intrinsic_coupling/flight-grasp-error-v3/confirm/plan.json}"

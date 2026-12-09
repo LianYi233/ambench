@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forced-pull response calibration and held-out policy comparison."""
+"""CBAG forced-pull response calibration and held-out policy comparison."""
 import argparse
 import csv
 import json
@@ -13,7 +13,7 @@ from plan import require,digest,write_json
 from grip_control import accept,PROVISIONAL_GATE
 from grasp_analyze import csv_write
 from agent_plan import PROTOCOL,SEEDS,MODES,check_plan,key,agent_hashes
-from agent_policy import MODEL_VERSION,ActiveGraspSupervisor,Observation
+from agent_policy import MODEL_VERSION,CBAGSupervisor,Observation,METHOD_NAME,METHOD_ACRONYM,method_label
 from grip_boundary_analyze import confusion,transitions
 
 
@@ -26,7 +26,7 @@ def load(path):
         r=json.loads(f.read_text())
         require(r["id"]==c["id"] and r["protocol"]==PROTOCOL and r["plan_sha256"]==sha,
                 f"Trial identity mismatch {c['id']}")
-        for field in ("level","speed","offset_mm","seed","control_mode","fruit_z","forced_shift_mm"):
+        for field in ("level","speed","offset_mm","seed","control_mode","fruit_z","forced_shift_mm","method_label"):
             require(c[field]==r[field],f"Trial field mismatch: {field}")
         require(r["status"] in ("VALID","INVALID_INIT"),"Unknown status")
         if r["status"]=="VALID":
@@ -50,7 +50,7 @@ def load(path):
                     require([a["shift_mm"] for a in attempts[1:]]==c["retry_schedule_mm"][:r["retry_count"]],
                             "Fixed baseline schedule changed")
                 else:
-                    ag=ActiveGraspSupervisor(p["response_model"],p["gate"],
+                    ag=CBAGSupervisor(p["response_model"],p["gate"],
                         "active" if c["control_mode"]=="center_agent" else "frozen")
                     decisions=r["supervisor_decisions"]
                     require(len(decisions)==len(attempts),"Missing agent decisions")
@@ -97,7 +97,7 @@ def scan(path,p,rows):
               "retained":r["retained_grasp"]} for r in usable]
     model_ready=(len(samples)>=40 and len({r["retained"] for r in samples})==2
                  and len(cells)==6 and all(r["n"]>=6 for r in cells))
-    result={"stage":"response","planned":len(rows),"valid_paired_trials":len(usable),
+    result={"method_name":METHOD_NAME,"method_acronym":METHOD_ACRONYM,"stage":"response","planned":len(rows),"valid_paired_trials":len(usable),
             "excluded_conditions":excluded,"cells":cells,"model_ready":model_ready,
             "initialization_rejections":sum(sum(x["status"]!="ok" for x in r["init_attempts"]) for r in rows),
             "note":"Sign-directed interventions are diagnostic, not an online recovery policy. Model is fit only from final forced-pull response samples; ground-truth height used offline only."}
@@ -115,7 +115,7 @@ def scan(path,p,rows):
     fig.savefig(out/"response_curves.png",dpi=200);plt.close(fig)
     print("[RESPONSE]",json.dumps(result),flush=True)
     require(model_ready,"Insufficient valid response coverage; inspect response_summary.json, do not start pilot")
-    model={"version":MODEL_VERSION,"seeds":list(SEEDS["response"]),"samples":samples,
+    model={"version":MODEL_VERSION,"method_name":METHOD_NAME,"method_acronym":METHOD_ACRONYM,"seeds":list(SEEDS["response"]),"samples":samples,
            "selection":p["selection"],"gate":p["gate"],"calibration_sha256":p["calibration_sha256"],
            "response_plan_sha256":digest(path),"agent_source_sha256":agent_hashes()}
     write_json(out/"response_model.json",model)
@@ -132,7 +132,7 @@ def pilot(path,p,rows):
         else:pairs.append(m)
     require(bool(pairs),"No valid matched conditions")
     def describe(pp):
-        return [{"mode":m,"n":len(pp),"retained":sum(t[m]["retained_grasp"] for t in pp),
+        return [{"mode":m,"method_label":method_label(m),"n":len(pp),"retained":sum(t[m]["retained_grasp"] for t in pp),
                  "rate":float(np.mean([t[m]["retained_grasp"] for t in pp])) if pp else None,
                  "triggered":sum(t[m]["retry_count"]>0 for t in pp),
                  "mean_retries":float(np.mean([t[m]["retry_count"] for t in pp])) if pp else None,
@@ -145,7 +145,7 @@ def pilot(path,p,rows):
     signs={label:describe([m for m in pairs if np.sign(m["center_pose"]["offset_mm"])==s])
            for s,label in ((-1,"negative"),(0,"nominal"),(1,"positive"))}
     changes={b:transitions(pairs,"center_agent",b) for b in MODES[:-1]}
-    result={"stage":"pilot","planned":len(rows),"complete_pairs":len(pairs),"excluded":excluded,
+    result={"method_name":METHOD_NAME,"method_acronym":METHOD_ACRONYM,"stage":"pilot","planned":len(rows),"complete_pairs":len(pairs),"excluded":excluded,
             "gate_confusion_ungated":confusion([m["center_pose"] for m in pairs]),
             "modes":summary,"by_sign":signs,"paired_agent_contrasts":changes,
             "by_seed":{str(seed):describe([m for m in pairs if m["center_pose"]["seed"]==seed]) for seed in p["seeds"]},
@@ -160,7 +160,7 @@ def pilot(path,p,rows):
             for f in ("retained_grasp","retry_count","final_shift_mm","elapsed_s","pull_executed"):
                 row[name+"_"+f]=r[f]
             for a,d in zip(r["attempts"],r["supervisor_decisions"]):
-                attempts.append({"id":r["id"],"mode":name,"offset_mm":r["offset_mm"],"seed":r["seed"],
+                attempts.append({"id":r["id"],"mode":name,"method_label":method_label(name),"offset_mm":r["offset_mm"],"seed":r["seed"],
                         **{k:a[k] for k in ("attempt","shift_mm","accepted","measured_center_shift_mm","center_fruit_z_mm")},
                         **a["quality"],"next_action":d["action"],"next_shift_mm":d.get("shift_mm"),
                         "belief_entropy_nats":d.get("belief_entropy_nats"),"trial_retained":r["retained_grasp"]})
@@ -170,11 +170,11 @@ def pilot(path,p,rows):
     x=np.arange(3);w=.2
     for j,name in enumerate(MODES):
         vals=[next(d for d in signs[s] if d["mode"]==name)["rate"] for s in ("negative","nominal","positive")]
-        ax.bar(x+(j-1.5)*w,[100*v if v is not None else np.nan for v in vals],w,label=name)
+        ax.bar(x+(j-1.5)*w,[100*v if v is not None else np.nan for v in vals],w,label=method_label(name))
     ax.set_xticks(x,["Negative","Nominal","Positive"]);ax.set_ylabel("Retained grasp (%)")
     ax.set_ylim(0,110);ax.legend(fontsize=8);ax.grid(axis="y",alpha=.2)
     fig.savefig(out/"agent_pilot_by_bias.png",dpi=200);plt.close(fig)
-    print("[PILOT]",json.dumps(result),flush=True)
+    print("[CBAG PILOT]",json.dumps(result),flush=True)
 
 
 def main():

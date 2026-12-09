@@ -2,7 +2,8 @@
 """Offline synthetic checks; not evidence of simulator performance."""
 import unittest
 import numpy as np
-from agent_policy import (MODEL_VERSION,GRID_MM,ResponseModel,ActiveGraspSupervisor,Observation)
+from agent_policy import (MODEL_VERSION,GRID_MM,ResponseModel,CBAGSupervisor,Observation,
+                          METHOD_ACRONYM,method_label,ActiveGraspSupervisor)
 from grip_control import PROVISIONAL_GATE
 from agent_plan import make_reference
 from plan import ArmFK,MAX_SPEED
@@ -27,6 +28,12 @@ class AgentTests(unittest.TestCase):
         self.model=synthetic_model()
         self.gate={**PROVISIONAL_GATE,"min_force_N":1.6}
 
+    def test_method_naming(self):
+        self.assertEqual(METHOD_ACRONYM,"CBAG")
+        self.assertEqual(method_label("center_agent"),"CBAG")
+        self.assertEqual(method_label("center_frozen"),"CBAG-Frozen")
+        self.assertIs(ActiveGraspSupervisor,CBAGSupervisor)
+
     def test_predict_shapes_and_finite(self):
         mean,var,p,pr,cats=ResponseModel(self.model).predict(np.array([[-100.,0.,100.]]))
         self.assertEqual(mean.shape,(1,3,4))
@@ -35,10 +42,10 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(np.all((p>=0)&(p<=1)) and np.all((pr>=0)&(pr<=1)))
 
     def test_gate_pass_and_budget(self):
-        a=ActiveGraspSupervisor(self.model,self.gate)
+        a=CBAGSupervisor(self.model,self.gate)
         a.observe(Observation(0,0.,q(2.0)))
         self.assertEqual(a.decide()["action"],"PULL")
-        a=ActiveGraspSupervisor(self.model,self.gate)
+        a=CBAGSupervisor(self.model,self.gate)
         a.observe(Observation(0,0.,q(.1)))
         d=a.decide()
         self.assertEqual(d["action"],"PROBE");self.assertNotEqual(d["shift_mm"],0)
@@ -49,8 +56,8 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(a.decide()["action"],"ABORT")
 
     def test_frozen_vs_updated_belief(self):
-        a=ActiveGraspSupervisor(self.model,self.gate,"active")
-        b=ActiveGraspSupervisor(self.model,self.gate,"frozen")
+        a=CBAGSupervisor(self.model,self.gate,"active")
+        b=CBAGSupervisor(self.model,self.gate,"frozen")
         obs=Observation(0,0.,q(.2))
         for ag in (a,b):ag.observe(obs)
         first=a.decide();self.assertEqual(first["shift_mm"],b.decide()["shift_mm"])

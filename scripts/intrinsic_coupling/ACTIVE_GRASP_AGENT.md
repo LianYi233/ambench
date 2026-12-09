@@ -1,10 +1,16 @@
-# Active grasp supervisor v1: response calibration then active probing
+# CBAG: Contact Belief-Guided Aerial Grasping
+
+CBAG is a contact-belief guided recovery policy for floating-base aerial
+manipulation. It estimates a latent relative grip height from successive
+contact observations and selects bounded regrasp actions using predicted
+retention, information gain and movement cost. The current implementation
+is a one-dimensional force/proprioception pilot, not a full visual VLA policy.
 
 New branch active_grasp_agent, based on intrinsic_coupling commit
 32660bea7783b789afe69696e56ff72a5d1b0487. All previous v3/v4 files and
 source locks unchanged.
 
-## Source review and design boundary
+## Related work and implementation distinctions
 
 AgenticTactileVLA (https://github.com/eliizavetas/agentic-tactile-vla,
 reviewed commit 00fa8f8beb532d866c9efb416de5bb5a3983d9ec):
@@ -12,10 +18,9 @@ ExecutionSupervisor, ClosureDetector, ContactDetector, FingerCorrector,
 verdict, mode selector, bridge authority-transition interface. Their code
 is MIT except Apache-derived bridge. We use original code here, not copy
 vendor files. Their five monitored flexion channels and device-specific
-motor effort cannot transfer directly to the two-finger FA-Hexa. Borrow
-selective postclosure assessment and recovery authority, not their
-thresholds or per-finger preload. Preserve flight PID and our
-Center-Pose control during recovery. The published core is reconstructed
+motor effort cannot transfer directly to the two-finger FA-Hexa. CBAG assesses contact after closure and chooses spatial regrasp actions
+rather than per-finger preload. It preserves flight PID and Center-Pose
+control during recovery. The published core is reconstructed
 from the paper and has not been rerun on original hardware.
 
 DA-GRD (https://arxiv.org/abs/2609.29065): abstract describes a weighted
@@ -48,12 +53,16 @@ reject_but_retained measures whether the previous gate was too strict.
 
 24 paired scene/reference conditions: near/far x slow/fast x
 negative/zero/positive x two new seeds 7500/7501. Four methods:
-- center_pose: unconditional nominal pull (no retry)
-- center_retry: original two fixed +/-12 mm retries with frozen gate
-- center_frozen: model-based candidate ranking after first observed
-  closure, then fixed ranking; no later belief update
-- center_agent: same model, same candidates and same gate, but update
+- Center-Pose (center_pose): unconditional nominal pull (no retry)
+- Center-Retry (center_retry): original two fixed +/-12 mm retries with frozen gate
+- CBAG-Frozen (center_frozen): model-based candidate ranking after first
+  observed closure, then fixed ranking; no later belief update
+- CBAG (center_agent): same model, same candidates and same gate, but update
   belief from every observed closure and rerank candidates.
+
+The identifiers in parentheses are stable machine-readable mode keys;
+all reports and plots use the method labels. CBAGSupervisor is the
+implementation class; ActiveGraspSupervisor is a compatibility alias.
 
 Both model-based methods select from -36..36 mm in 6 mm resolution,
 exclude previously tried positions, and use at most 2 additional
@@ -91,15 +100,21 @@ probability is logged. No online parameter learning, no LLM.
     git switch -c active_grasp_agent --track origin/active_grasp_agent
     source ~/AMBench/activate_ambench.sh
     python scripts/intrinsic_coupling/test_active_grasp_agent.py
-    bash scripts/intrinsic_coupling/agent_launch.sh response
+    bash scripts/intrinsic_coupling/cbag_launch.sh response
 
 After inspecting response_summary.json and response_model.json:
 
-    bash scripts/intrinsic_coupling/agent_launch.sh pilot
+    bash scripts/intrinsic_coupling/cbag_launch.sh pilot
 
-Default output: ~/AMBench/outputs/intrinsic_coupling/active-grasp-agent-v1
+Default output: ~/AMBench/outputs/intrinsic_coupling/cbag-v1
 Existing v3 confirm and v4 calibrate archives remain required. Same
-command resumes. To build without running, pass output root and plan as
+command resumes for matching source hashes. The naming refactor changes
+agent source hashes, so the new default root keeps earlier plans/results
+untouched. If response/pilot was already run before the rename, preserve
+that directory and use the pre-rename commit d378f461f246f4bebb180dc3f46eb516adca0180
+(e.g. in a separate worktree) to resume or analyze those results. The
+existing v3/v4 calibration remains compatible; do not recalibrate merely
+for the naming change. To build without running, pass output root and plan as
 second and third arguments. GRIP_GROUP=far-center_probe runs just that
 response group. Preserve old source-locked results on updates.
 

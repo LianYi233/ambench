@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Separate forced-response and active-supervisor pilot plans."""
+"""CBAG: separate forced-response and held-out belief-guided grasp plans."""
 import argparse
 from collections import defaultdict
 import json
@@ -10,7 +10,7 @@ from plan import (ArmFK,URDF,DT,DISTANCES,FRUIT_X,BASE_Z,FRUIT_Z,GRASP_X_OFFSET,
 from grip_plan import hashes,LEVELS,SPEEDS
 from grip_boundary_plan import checked_calibration,boundary_hashes
 from grip_control import retry_schedule
-from agent_policy import GRID_MM,MODEL_VERSION
+from agent_policy import GRID_MM,MODEL_VERSION,METHOD_NAME,METHOD_ACRONYM,method_label
 
 PROTOCOL="active-grasp-agent-v1"
 SEEDS={"response":(7400,7401),"pilot":(7500,7501)}
@@ -109,7 +109,7 @@ def build(stage,selected):
                         suffix=f"-shift{forced:+d}" if forced is not None else ""
                         cases.append({"id":f"ag-{stage}-{l}-{mode}-{s}-z{off:+g}-s{seed}"+suffix,
                               "group":l+"-"+mode,"experiment":"grasp","level":l,"speed":s,"offset_mm":off,
-                              "seed":seed,"base_mode":"floating","control_mode":mode,
+                              "seed":seed,"base_mode":"floating","control_mode":mode,"method_label":method_label(mode),
                               "forced_shift_mm":forced,
                               "retry_schedule_mm":retry_schedule("center_retry",seed) if mode=="center_retry" else [],
                               **ref})
@@ -122,6 +122,7 @@ def build(stage,selected):
 
 def check_plan(p):
     stage=p["stage"]
+    require(p["method_name"]==METHOD_NAME and p["method_acronym"]==METHOD_ACRONYM,"Method naming mismatch")
     require(p["protocol"]==PROTOCOL and stage in SEEDS and p["source_sha256"]==hashes()
             and p["boundary_source_sha256"]==boundary_hashes() and p["agent_source_sha256"]==agent_hashes()
             and p["urdf_sha256"]==digest(URDF),"Agent plan/source mismatch")
@@ -134,6 +135,7 @@ def check_plan(p):
     for c in p["cases"]:
         require(c["seed"] in SEEDS[stage] and c["base_mode"]=="floating"
                 and c["control_mode"] in expected_modes and c["group"]==c["level"]+"-"+c["control_mode"],"Wrong scene/group")
+        require(c["method_label"]==method_label(c["control_mode"]),"Method label mismatch")
         grouped[key(c)].append(c)
     expected={(l,s,float(o),seed) for l in LEVELS for s in SPEEDS for o in p["selection"][l+"/"+s]
               if stage=="pilot" or o!=0 for seed in SEEDS[stage]}
@@ -197,6 +199,7 @@ def main():
     # Remove boundary-only metadata before constructing the new stage identity.
     old.pop("expected_pairs",None)
     identity={**old,"protocol":PROTOCOL,"stage":a.stage,"seeds":list(SEEDS[a.stage]),
+              "method_name":METHOD_NAME,"method_acronym":METHOD_ACRONYM,
               "agent_source_sha256":agent_hashes(),"response_model":None,"response_model_sha256":None,
               "expected_cases":COUNTS[a.stage],"expected_condition_count":16 if a.stage=="response" else 24,
               "expected_modes":["center_probe"] if a.stage=="response" else list(MODES)}
@@ -231,7 +234,7 @@ def main():
         check_plan(existing);print("[PLAN EXISTS]",path);return
     plan={**identity,"cases":build(a.stage,identity["selection"])}
     check_plan(plan);write_json(path,plan)
-    print("[PLAN OK]",len(plan["cases"]),"trials",a.stage,"seeds",SEEDS[a.stage],flush=True)
+    print("[CBAG PLAN OK]",len(plan["cases"]),"trials",a.stage,"seeds",SEEDS[a.stage],flush=True)
 
 
 if __name__=="__main__":main()

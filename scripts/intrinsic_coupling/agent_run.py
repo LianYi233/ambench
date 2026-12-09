@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run independent active-grasp response and supervisor pilot probes."""
+"""Run CBAG response calibration and belief-guided grasp evaluation."""
 from __future__ import annotations
 
 import argparse
@@ -178,7 +178,7 @@ from scipy.spatial.transform import Rotation
 from grip_geometry import GripGeometry,FINGER_NAMES,JOINT_NAMES
 from grip_control import CenterCorrection,contact_quality,accept
 from agent_plan import PROTOCOL,check_plan
-from agent_policy import ActiveGraspSupervisor,Observation
+from agent_policy import CBAGSupervisor,Observation
 from correction_v3 import VerticalCorrection
 
 
@@ -394,7 +394,7 @@ def run_case(env,fk,geom,fingers,fruit_offset,case,folder,plan_sha,gate,response
     first_align=[r for r in close_rows if r["phase"]=="align"][-1]
     center0=float(first_align["grip_center_2"])
     gates=[];decisions=[]
-    agent=ActiveGraspSupervisor(response_model,gate,
+    agent=CBAGSupervisor(response_model,gate,
           "active" if mode=="center_agent" else "frozen") if mode in ("center_agent","center_frozen") else None
 
     def assess(batch):
@@ -444,7 +444,7 @@ def run_case(env,fk,geom,fingers,fruit_offset,case,folder,plan_sha,gate,response
         while True:
             feasible=[s for s in case["candidate_shifts_mm"] if f"{shift}:{s}" in case["shift_paths"]]
             decision=agent.decide(feasible);decisions.append(decision)
-            print("[AGENT DECISION]",case["id"],decision["action"],decision.get("shift_mm"),
+            print("[CBAG DECISION]",case["method_label"],case["id"],decision["action"],decision.get("shift_mm"),
                   "entropy=",decision["belief_entropy_nats"],flush=True)
             if decision["action"]!="PROBE":
                 pull_executed=decision["action"]=="PULL";break

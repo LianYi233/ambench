@@ -1,9 +1,10 @@
-"""Lightweight Bayesian active-grasp supervisor (simulation proof of concept).
+"""CBAG: Contact Belief-Guided Aerial Grasping.
 
-Original implementation inspired by execution-time supervisory authority and
-task-relevant belief updating, not a port or reproduction of either paper.
+Bayesian inference over latent relative grip height and interaction-informed
+probe selection for a floating-base, two-finger aerial manipulator.
 No simulator, camera, object pose, scenario bias, seed, or success label enters
 online decisions. The response model is learned offline from forced pulls.
+See ACTIVE_GRASP_AGENT.md for scope, related work and attribution.
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -15,6 +16,19 @@ HYPOTHESES_MM=np.arange(-48.,49.,2.)
 MAX_RETRIES=2
 BANDWIDTH_MM=8.
 MODEL_VERSION="height-response-kernel-v1"
+METHOD_NAME="Contact Belief-Guided Aerial Grasping"
+METHOD_ACRONYM="CBAG"
+MODE_LABELS={
+    "center_probe":"Forced-response probe",
+    "center_pose":"Center-Pose",
+    "center_retry":"Center-Retry",
+    "center_frozen":"CBAG-Frozen",
+    "center_agent":"CBAG",
+}
+
+
+def method_label(mode):
+    return MODE_LABELS[mode]
 
 
 def features(q):
@@ -87,8 +101,8 @@ class Observation:
     quality: dict
 
 
-class ActiveGraspSupervisor:
-    """One episode's contact history, belief and bounded action selection.
+class CBAGSupervisor:
+    """Contact-belief inference and bounded action selection within one grasp.
 
     Both active and frozen variants use the same first measurement. Frozen
     ranks the actions once. Active updates after each new interaction.
@@ -155,7 +169,8 @@ class ActiveGraspSupervisor:
                 "height_mean_mm":float(self.belief@self.h),
                 "height_map_mm":float(self.h[np.argmax(self.belief)]),
                 "hypotheses_mm":self.h.tolist(),"belief":self.belief.tolist(),
-                "gate_pass":bool(passed),"variant":self.variant}
+                "gate_pass":bool(passed),"variant":self.variant,
+                "method_label":method_label("center_agent" if self.variant=="active" else "center_frozen")}
         if passed:
             return {**report,"action":"PULL","reason":"shared_frozen_gate_pass"}
         if len(self.history)-1>=MAX_RETRIES:
@@ -171,3 +186,7 @@ class ActiveGraspSupervisor:
             return {**report,"action":"ABORT","reason":"no_feasible_unvisited_candidate"}
         return {**report,"action":"PROBE","shift_mm":ranked[0]["shift_mm"],
                 "ranking":ranked,"reason":"initial_ranking" if self.variant=="frozen" else "updated_belief_utility"}
+
+
+# Compatibility for callers of the initial experimental implementation.
+ActiveGraspSupervisor = CBAGSupervisor
