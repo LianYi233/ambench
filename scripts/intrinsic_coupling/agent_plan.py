@@ -125,10 +125,15 @@ def check_plan(p):
     require(p["protocol"]==PROTOCOL and stage in SEEDS and p["source_sha256"]==hashes()
             and p["boundary_source_sha256"]==boundary_hashes() and p["agent_source_sha256"]==agent_hashes()
             and p["urdf_sha256"]==digest(URDF),"Agent plan/source mismatch")
-    require(p["seeds"]==list(SEEDS[stage]) and len(p["cases"])==COUNTS[stage],"Stage identity mismatch")
+    expected_modes=["center_probe"] if stage=="response" else list(MODES)
+    require(p["seeds"]==list(SEEDS[stage]) and len(p["cases"])==COUNTS[stage]
+            and p["expected_cases"]==COUNTS[stage] and p["expected_modes"]==expected_modes
+            and p["expected_condition_count"]==(16 if stage=="response" else 24), "Stage identity mismatch")
+    require(len({c["id"] for c in p["cases"]})==len(p["cases"]),"Duplicate trial IDs")
     grouped=defaultdict(list)
     for c in p["cases"]:
-        require(c["seed"] in SEEDS[stage] and c["base_mode"]=="floating","Wrong scene")
+        require(c["seed"] in SEEDS[stage] and c["base_mode"]=="floating"
+                and c["control_mode"] in expected_modes and c["group"]==c["level"]+"-"+c["control_mode"],"Wrong scene/group")
         grouped[key(c)].append(c)
     expected={(l,s,float(o),seed) for l in LEVELS for s in SPEEDS for o in p["selection"][l+"/"+s]
               if stage=="pilot" or o!=0 for seed in SEEDS[stage]}
@@ -141,6 +146,9 @@ def check_plan(p):
         else:
             require(len(cs)==len(MODES) and {c["control_mode"] for c in cs}==set(MODES),"Incomplete pilot pairing")
             require(all(tuple(c["candidate_shifts_mm"])==GRID_MM for c in cs),"Unequal candidate set")
+            for c in cs:
+                expected=retry_schedule("center_retry",c["seed"]) if c["control_mode"]=="center_retry" else []
+                require(c["retry_schedule_mm"]==expected,"Fixed schedule mismatch")
         for c in cs[1:]:
             for f in ("base","q0","fruit_z","segments","retry_ends","shift_paths","pulls","aborts"):
                 require(c[f]==cs[0][f],f"Unmatched reference {c['id']}: {f}")
@@ -186,9 +194,12 @@ def main():
     require(a.stage and a.v3_plan and a.calibration,"Stage, v3 plan and calibration required")
     old=checked_calibration(a.v3_plan,a.calibration)
     require((a.stage=="pilot")==bool(a.response_model),"Pilot requires independent response data")
+    # Remove boundary-only metadata before constructing the new stage identity.
+    old.pop("expected_pairs",None)
     identity={**old,"protocol":PROTOCOL,"stage":a.stage,"seeds":list(SEEDS[a.stage]),
               "agent_source_sha256":agent_hashes(),"response_model":None,"response_model_sha256":None,
-              "expected_cases":COUNTS[a.stage]}
+              "expected_cases":COUNTS[a.stage],"expected_condition_count":16 if a.stage=="response" else 24,
+              "expected_modes":["center_probe"] if a.stage=="response" else list(MODES)}
     if a.response_model:
         model=json.loads(a.response_model.read_text())
         rp=a.response_model.parent/"plan.json"
@@ -198,6 +209,21 @@ def main():
         require(response_plan["stage"]=="response" and model["gate"]==identity["gate"]
                 and model["calibration_sha256"]==identity["calibration_sha256"]
                 and model["selection"]==identity["selection"],"Response model not from this calibration")
+        planned={c["id"]:c for c in response_plan["cases"]}
+        require(len(model["samples"])>=40 and len({r["id"] for r in model["samples"]})==len(model["samples"]),
+                "Invalid response model sample count")
+        response_sha=digest(rp)
+        for sample in model["samples"]:
+            c=planned.get(sample["id"]);require(c is not None,"Response sample not planned")
+            f=rp.parent/"trials"/c["id"]/"summary.json"
+            r=json.loads(f.read_text())
+            require(r["status"]=="VALID" and r["plan_sha256"]==response_sha
+                    and r["protocol"]==PROTOCOL and r["pull_executed"] and r["retry_count"]==1,
+                    "Response model sample identity mismatch")
+            expected={"id":r["id"],"center_fruit_z_mm":r["last_close_center_fruit_z_mm"],
+                      "quality":r["last_contact_quality"],"accepted":r["attempts"][-1]["accepted"],
+                      "retained":r["retained_grasp"]}
+            require(sample==expected,"Model sample differs from archived forced-pull result")
         identity.update({"response_model":model,"response_model_sha256":digest(a.response_model)})
     if path.exists():
         existing=json.loads(path.read_text())
