@@ -11,7 +11,7 @@ import torch
 import isaaclab.sim as sim_utils
 from isaaclab.assets import RigidObject,RigidObjectCfg
 from isaaclab.sensors import Camera,ContactSensor,ContactSensorCfg
-from pxr import Gf,Sdf,Usd,UsdGeom,UsdPhysics
+from pxr import Gf,Usd,UsdGeom,UsdPhysics
 
 from ambench.branch_scene_geometry import branch_layout,PART_NAMES
 from ambench.tasks.base.base_env import BaseEnv
@@ -22,6 +22,10 @@ from .branch_harvesting_env_cfg import BranchHarvestingEnvCfg
 def _check(ok,message):
     if not ok:
         raise RuntimeError(message)
+
+
+def _matrix_array(matrix,n):
+    return np.array([[float(matrix[i][j]) for j in range(n)] for i in range(n)])
 
 
 def _rigid_frame(matrix):
@@ -51,7 +55,7 @@ def _align_fruit_before_play(stage,wrapper,body,desired_pos):
     local=old_wrapper*old_body.GetInverse()*desired*parent_world.GetInverse()
     UsdGeom.Xformable(wrapper).MakeMatrixXform().Set(local)
     current=_rigid_frame(UsdGeom.XformCache(Usd.TimeCode.Default()).GetLocalToWorldTransform(body))
-    err=np.max(abs(np.asarray(current)-np.asarray(desired)))
+    err=np.max(abs(_matrix_array(current,4)-_matrix_array(desired,4)))
     _check(err<1e-5,f"Could not align the authored lemon rigid-body pose before simulation: {err}")
 
 
@@ -135,11 +139,11 @@ class BranchHarvesting(LemonHarvesting):
         _check(err<1e-6,f"Initial joint anchor mismatch: {err} m")
         # Both stem and fruit have identity world orientation; local frames are
         # aligned and the constraint will be created when simulation starts.
-        _check(np.max(abs(np.asarray(stem_frame.ExtractRotationMatrix())-np.eye(3)))<1e-5,
+        _check(np.max(abs(_matrix_array(stem_frame.ExtractRotationMatrix(),3)-np.eye(3)))<1e-5,
                "Unexpected stem orientation")
         joint=UsdPhysics.FixedJoint.Define(stage,env_path+"/FruitPeduncleJoint")
-        joint.CreateBody0Rel().SetTargets([Sdf.Path(stem.GetPath())])
-        joint.CreateBody1Rel().SetTargets([Sdf.Path(fruit.GetPath())])
+        joint.CreateBody0Rel().SetTargets([stem.GetPath()])
+        joint.CreateBody1Rel().SetTargets([fruit.GetPath()])
         joint.CreateLocalPos0Attr().Set(Gf.Vec3f(*map(float,local0)))
         joint.CreateLocalPos1Attr().Set(Gf.Vec3f(*map(float,local1)))
         joint.CreateLocalRot0Attr().Set(Gf.Quatf(1.,Gf.Vec3f(0.,0.,0.)))
