@@ -68,6 +68,23 @@ bash scripts/intrinsic_coupling/cbag2d_launch.sh boundary pack
 bash scripts/intrinsic_coupling/cbag2d_launch.sh eval pack
 ```
 
+## Complete the X-Z boundary grid
+
+After the 112 boundary trials, run the [supplemental scanner](cbag2d_grid/README.md)
+from the repository root. It verifies the original trajectories and runs only
+the 21 remaining X-Z positions at both distances and on both original layouts.
+The 84 additional direct pulls use GPU 0 and keep their own plan and outputs
+under `boundary_fill84/`. Repeat the same command to resume.
+
+```bash
+bash scripts/intrinsic_coupling/cbag2d_grid/run_grid.sh run
+```
+
+Use `plan` for CPU preflight or `plot` to redraw the available batches without
+starting Isaac Lab. Open `boundary_fill84/figures/explore.html` for individual
+outcomes. Neither the calibration records nor the held-out policy comparisons
+contribute to this grid.
+
 ## Protocol
 
 The nominal X target is relative to the original end-effector approach target.
