@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 from isaaclab.app import AppLauncher
 
+from ambench.energy_logging import EnergyLog, add_battery_args, configure_battery
 from ambench_learn.eval.common import (
     EvalBatch,
     add_common_eval_args,
@@ -33,14 +34,27 @@ from ambench_learn.eval.run import EvalRun
 # add argparse arguments
 parser = argparse.ArgumentParser(description="Evaluate OpenPI policies zero-shot on Isaac Lab environments.")
 add_common_eval_args(parser)
+add_battery_args(parser)
 parser.add_argument(
     "--ee-only",
     action="store_true",
     help="Only send end-effector camera to OpenPI.",
 )
 
-parser.add_argument("--force-aware", action="store_true", help="Send the two measured lemon contact-force magnitudes to a force-aware policy.")
-parser.add_argument("--expected-checkpoint", type=str, default=None, help="Fail before environment creation if the connected policy advertises a different checkpoint path.")
+parser.add_argument(
+    "--force-aware",
+    action="store_true",
+    help="Send the two measured lemon contact-force magnitudes to a force-aware policy.",
+)
+parser.add_argument(
+    "--flight-aware", action="store_true", help="Append measured UAV pose and velocities to the policy state."
+)
+parser.add_argument(
+    "--expected-checkpoint",
+    type=str,
+    default=None,
+    help="Fail before environment creation if the connected policy advertises a different checkpoint path.",
+)
 parser.add_argument("--prompt", type=str, default=None, help="Language instruction prompt (required).")
 parser.add_argument("--host", type=str, default="localhost", help="Host running the remote OpenPI policy server.")
 parser.add_argument("--port", type=int, default=8000, help="Port used by the remote OpenPI policy server.")
@@ -125,6 +139,7 @@ from ambench_learn.policies.pi.eval_utils import (
     build_openpi_example,
     default_action_for_env,
     expand_policy_actions,
+    validate_openpi_state_metadata,
 )
 
 # set numpy print options
@@ -139,6 +154,7 @@ def _run_rollout_batch(
     batch: EvalBatch,
     action_semantics: str,
     max_timesteps: int,
+    energy_log: EnergyLog | None = None,
 ) -> bool:
     num_envs = env.unwrapped.num_envs
     env_indices = list(range(num_envs))
@@ -148,13 +164,8 @@ def _run_rollout_batch(
     else:
         raw_obs, _ = env.reset(seed=batch.seed)
 
-
     # AMBENCH_VIDEO_SUCCESS_LABEL
-    video_episode_ids = (
-        list(env.episode_ids)
-        if isinstance(env, RecordVideo)
-        else None
-    )
+    video_episode_ids = list(env.episode_ids) if isinstance(env, RecordVideo) else None
 
     action_plans: list[collections.deque[torch.Tensor]] = [collections.deque() for _ in env_indices]
     success = [False for _ in env_indices]
@@ -165,6 +176,8 @@ def _run_rollout_batch(
     latest_tracking: list[dict[str, Any] | None] = [None for _ in env_indices]
     for env_index in tracked_env_indices:
         eval_run.start_rollout(rollout_idx=batch.start + env_index, batch_env_index=env_index)
+        if energy_log is not None:
+            energy_log.start(batch.start + env_index, env_index, env.unwrapped.battery.snapshot())
 
     stop_evaluation = False
     for step in range(max_timesteps):
@@ -195,6 +208,7 @@ def _run_rollout_batch(
                         action_semantics=action_semantics,
                         prompt=args.prompt,
                         force_aware=args.force_aware,
+                        flight_aware=args.flight_aware,
                     )
                     if args.ee_only:
                         example.pop("am_bench/base_image", None)
@@ -212,9 +226,27 @@ def _run_rollout_batch(
             action_rows.append(action_row.reshape(env.action_space.shape[-1]))
         actions_env = torch.stack(action_rows, dim=0).to(device=env.unwrapped.device, dtype=torch.float32)
 
+        # Invalid policy output must not poison the physical state or energy of
+        # the other vector environments. This trial ends at its last valid step.
+        invalid_actions = ~torch.isfinite(actions_env).flatten(start_dim=1).all(dim=1)
+        for env_index in tracked_env_indices:
+            if not done[env_index] and bool(invalid_actions[env_index].item()):
+                done[env_index] = True
+                termination_reasons[env_index] = "nonfinite_action"
+                actions_env[env_index] = default_action_for_env(
+                    env,
+                    action_semantics=action_semantics,
+                    env_index=env_index,
+                ).reshape(env.action_space.shape[-1])
+        if all(done):
+            break
+
         raw_obs, reward, terminated, truncated, info = env.step(actions_env)
-        actions_are_nan = torch.isnan(actions_env).flatten(start_dim=1).any(dim=1)
         stepped_env_indices = [env_index for env_index in tracked_env_indices if not done[env_index]]
+        if energy_log is not None:
+            for env_index in stepped_env_indices:
+                # info is captured before Isaac Lab's internal terminal reset.
+                energy_log.sample(batch.start + env_index, info["battery"])
 
         # Update per-environment tracking and completion state.
         for env_index in tracked_env_indices:
@@ -223,11 +255,7 @@ def _run_rollout_batch(
 
             executed_steps[env_index] += 1
             success_criteria[env_index].update(info)
-            episode_done = (
-                bool(terminated[env_index].item())
-                or bool(truncated[env_index].item())
-                or bool(actions_are_nan[env_index].item())
-            )
+            episode_done = bool(terminated[env_index].item()) or bool(truncated[env_index].item())
             if eval_run.tracking_enabled and not episode_done:
                 latest_tracking[env_index] = eval_run.record_timestep(
                     env=env,
@@ -242,9 +270,6 @@ def _run_rollout_batch(
                 success[env_index] = True
                 done[env_index] = True
                 termination_reasons[env_index] = "success"
-            elif bool(actions_are_nan[env_index].item()):
-                done[env_index] = True
-                termination_reasons[env_index] = "nan_action"
             elif bool(truncated[env_index].item()):
                 done[env_index] = True
                 termination_reasons[env_index] = "timeout"
@@ -269,6 +294,14 @@ def _run_rollout_batch(
     # Finalize every rollout represented by this vectorized batch.
     for env_index in tracked_env_indices:
         rollout_idx = batch.start + env_index
+        extra = success_criteria[env_index].to_record()
+        if energy_log is not None:
+            extra["battery"] = energy_log.finish(
+                rollout_idx,
+                success=success[env_index],
+                termination_reason=termination_reasons[env_index],
+                completed=termination_reasons[env_index] != "app_stopped",
+            )
         rollout_record = eval_run.finish_rollout(
             rollout_idx,
             batch_env_index=env_index,
@@ -276,7 +309,7 @@ def _run_rollout_batch(
             executed_steps=executed_steps[env_index],
             subtask_completion=success_criteria[env_index].completion_fraction,
             termination_reason=termination_reasons[env_index],
-            extra=success_criteria[env_index].to_record(),
+            extra=extra,
         )
 
         if video_episode_ids is not None:
@@ -286,6 +319,12 @@ def _run_rollout_batch(
                 success=bool(rollout_record["success"]),
             )
         eval_run.print_rollout_finished(rollout_record, total=args.num_rollouts)
+        if energy_log is not None:
+            battery = extra["battery"]
+            print(
+                f"  Energy: {battery['energy_used_j']:.1f} J; battery: {battery['remaining_wh']:.3f} Wh"
+                f" ({battery['soc_percent']:.2f}%)"
+            )
     return stop_evaluation
 
 
@@ -297,10 +336,7 @@ def main() -> None:
         advertised = str(server_metadata.get("checkpoint", "")).rstrip("/")
         if advertised != args.expected_checkpoint.rstrip("/"):
             raise ValueError(f"Wrong policy checkpoint: {advertised!r}; expected {args.expected_checkpoint!r}")
-    if bool(server_metadata.get("force_aware", False)) != args.force_aware:
-        raise ValueError("--force-aware must match the policy server metadata.")
-    if args.force_aware and server_metadata.get("state_dim") != 10:
-        raise ValueError("Force-aware policy must advertise a 10D state.")
+    validate_openpi_state_metadata(server_metadata, force_aware=args.force_aware, flight_aware=args.flight_aware)
     run_dir = resolve_eval_output_dir(policy="PI", task=args.task, output_dir=args.output_dir)
 
     scene_camera_cfg = (
@@ -316,6 +352,7 @@ def main() -> None:
         disturbance=args.disturbance,
         scene_camera_cfg=scene_camera_cfg,
     )
+    configure_battery(env_cfg, args)
     env = gym.make(args.task, cfg=env_cfg).unwrapped
     env_fps = round(1.0 / float(env.unwrapped.dt))
     args.action_execution_stride = 1
@@ -347,6 +384,8 @@ def main() -> None:
             "Policy ID": args.policy_id,
             "Prompt": args.prompt,
             "Force-aware": args.force_aware,
+            "Flight-aware": args.flight_aware,
+            "Battery model": env.battery.config_dict() if env.battery is not None else None,
             "Server metadata": server_metadata,
             "Eval overrides": eval_overrides or None,
         },
@@ -361,20 +400,25 @@ def main() -> None:
         record_video_cls=RecordVideo,
     )
     max_timesteps = env.unwrapped.max_episode_length
+    energy_log = EnergyLog(run_dir, model=env.unwrapped.battery.config_dict()) if args.battery else None
 
     def run_batch(batch: EvalBatch) -> bool:
-        return _run_rollout_batch(args, client, env, eval_run, batch, action_semantics, max_timesteps)
+        return _run_rollout_batch(args, client, env, eval_run, batch, action_semantics, max_timesteps, energy_log)
 
-    run_evaluation_batches(
-        eval_run=eval_run,
-        env=env,
-        simulation_app=simulation_app,
-        requested_rollouts=args.num_rollouts,
-        num_envs=env.unwrapped.num_envs,
-        run_batch=run_batch,
-        base_seed=args.seed,
-        video_folder=video_folder,
-    )
+    try:
+        run_evaluation_batches(
+            eval_run=eval_run,
+            env=env,
+            simulation_app=simulation_app,
+            requested_rollouts=args.num_rollouts,
+            num_envs=env.unwrapped.num_envs,
+            run_batch=run_batch,
+            base_seed=args.seed,
+            video_folder=video_folder,
+        )
+    finally:
+        if energy_log is not None:
+            energy_log.close()
 
 
 if __name__ == "__main__":

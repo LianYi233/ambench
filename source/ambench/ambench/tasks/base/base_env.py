@@ -20,6 +20,7 @@ from pxr import Gf, UsdGeom
 
 from ambench.controllers.control_pipeline import ControlPipeline
 from ambench.controllers.controller_cfg import BaseController, ControllerOutput
+from ambench.robots.battery import BatteryMonitor
 from ambench.robots.robot_io import RobotCommand, RobotIO
 from ambench.tasks.base.base_env_cfg import BaseEnvCfg
 
@@ -32,6 +33,7 @@ class BaseEnv(DirectRLEnv):
     cfg: BaseEnvCfg
 
     def __init__(self, cfg: BaseEnvCfg, render_mode: str | None = None, **kwargs):
+        self.battery: BatteryMonitor | None = None
         if cfg.enable_aerodynamic_effects:
             cfg.sim.enable_scene_query_support = True
         super().__init__(cfg, render_mode, **kwargs)
@@ -48,6 +50,17 @@ class BaseEnv(DirectRLEnv):
         pipeline_cfg = self.cfg.robot_profile.control
         self.control_pipeline: ControlPipeline = pipeline_cfg.class_type(self, pipeline_cfg)
         self.actions = torch.zeros((self.num_envs, self.cfg.action_space), device=self.device)
+        if self.cfg.battery.enabled:
+            multirotor = self.cfg.robot_profile.robot.multirotor
+            if multirotor is None or multirotor.actuator is None:
+                raise ValueError("Battery accounting requires a multirotor with rotor actuator parameters.")
+            self.battery = BatteryMonitor(
+                self.cfg.battery,
+                num_envs=self.num_envs,
+                device=self.device,
+                rotor_radius_m=multirotor.actuator.propeller_radius,
+            )
+            self._battery_joint_ids = self.arm_joint_ids + self.gripper_joint_ids
         logger.info(
             "Robot/control profile: %s / %s / %s",
             self.cfg.robot_profile.robot.robot_id,
@@ -112,6 +125,10 @@ class BaseEnv(DirectRLEnv):
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Check task success, record criteria, and apply the episode timeout."""
+        if self.battery is not None:
+            # DirectRLEnv resets completed environments before returning observations.
+            # Clone now so the caller receives the completed episode's last interval.
+            self.extras["battery"] = self.battery.snapshot()
         terminated, criteria = self._get_success()
         if criteria:
             self.extras["success_criteria"] = {
@@ -222,6 +239,21 @@ class BaseEnv(DirectRLEnv):
         """Apply the command prepared by the selected control pipeline."""
         command: RobotCommand = self._robot_command
         self.robot_io.apply(command)
+        if self.battery is not None:
+            if command.motor_thrusts is None:
+                raise RuntimeError("Battery accounting requires allocated rotor-thrust telemetry.")
+            joint_torque = None
+            joint_velocity = None
+            if self.battery.cfg.include_arm_work:
+                joint_torque = self.robot.data.applied_torque[:, self._battery_joint_ids]
+                joint_velocity = self.robot.data.joint_vel[:, self._battery_joint_ids]
+            # _apply_action runs once per physics interval, not once per policy action.
+            self.battery.update(
+                command.motor_thrusts,
+                self.cfg.sim.dt,
+                arm_joint_torque=joint_torque,
+                arm_joint_velocity=joint_velocity,
+            )
 
     def _reset_idx(self, env_ids: Sequence[int] | torch.Tensor | None):
         """Reset simulator state, robot command buffers, and the control pipeline."""
@@ -244,6 +276,8 @@ class BaseEnv(DirectRLEnv):
         self.robot.write_root_velocity_to_sim(default_root_state[:, 7:], env_ids_tensor)
         self.robot.write_joint_state_to_sim(joint_pos, joint_vel, None, env_ids_tensor)
         self.control_pipeline.reset(default_root_state, env_ids_tensor)
+        if self.battery is not None:
+            self.battery.reset(env_ids_tensor)
 
     def step(self, action: torch.Tensor):
         """Apply observation noise once to list or tensor policy observations."""
@@ -270,5 +304,10 @@ class BaseEnv(DirectRLEnv):
                 ]
             elif isinstance(policy_obs, torch.Tensor):
                 obs_buf["policy"] = self._observation_noise_model(policy_obs)
+
+        if self.battery is not None:
+            # Diagnostics describe the returned (possibly reset) observation. Battery
+            # data never enter the policy dictionaries or their noise transformation.
+            obs_buf["battery"] = self.battery.snapshot()
 
         return obs_buf, reward_buf, terminated, truncated, extras

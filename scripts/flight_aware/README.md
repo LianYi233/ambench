@@ -1,0 +1,239 @@
+# 飞行状态条件化的 π0.5 baseline
+
+这一版把无人机的**位置、姿态、线速度、角速度**提供给原有采摘策略，用来检验：在相同图像、示范和控制器下，知道机体正在如何运动，是否能让末端动作更稳、更省能。
+
+电量仿真通过采集和评测命令的 `--battery` 开启。电量用于记录和比较能耗，本轮不会自动加入策略输入。能源模型的参数、记录粒度和适用范围见下方的电量说明。
+
+## 1. 原来到底是几维，现在增加了什么
+
+当前仓库中的 EE baseline 是 **8 维**，由末端位置 3 维、末端四元数 4 维、夹爪宽度 1 维组成。它不是 7 个或 8 个机械臂关节角。在 `ee_local_relative` 表示下，模型输入前的末端位置和姿态会变成当前末端坐标系中的零位置和单位四元数；新代码保留这个已有处理。
+
+| 输入版本 | 原有输入 | 追加输入 | 归一化前维数 | 命令参数 |
+| --- | --- | --- | --- | --- |
+| 匹配的原始对照 | 原 EE 状态 | 无 | 8 | `--variant ee` |
+| 本次主要 baseline | 原 EE 状态 | UAV 状态 13 维 | 21 | `--variant ee-flight` |
+| 已有接触力对照 | 原 EE 状态 + 左右指接触力 | 无 | 10 | `--variant force` |
+| 可选扩展 | 原 EE 状态 + 左右指接触力 | UAV 状态 13 维 | 23 | `--variant force-flight` |
+
+新增的 13 维按以下顺序拼接。采集、导出、训练、推理使用同一份 `ambench.flight_state` 定义。
+
+| 字段 | 维数 | 单位及坐标约定 |
+| --- | --- | --- |
+| `base_pos` | 3 | m；世界坐标轴，位置减去并行环境的原点 |
+| `base_quat` | 4 | 世界姿态；四元数顺序 `w, x, y, z` |
+| `base_lin_vel` | 3 | m/s；世界坐标轴 |
+| `base_ang_vel` | 3 | rad/s；世界坐标轴 |
+
+导出保留测量值，模型输入端统一将机体四元数归一化并固定正负号。机体状态不旋转到末端坐标系。缺失、NaN、无穷值、维数不符和零四元数都会报错；缺失速度不会被默认为零。
+
+π0.5 在这个配置中会先归一化状态，再将状态编码为离散 token，与图像和任务文字一起条件化动作预测。因此，这是完整修改训练和推理的状态输入链路，不是只改一个维度声明。内部仍按原模型填充至 32 维，输出仍是原有的 **8 维末端位姿及夹爪动作**，预测长度仍为 50。
+
+这一步能检验“飞行状态是否有助于末端策略”。无人机与机械臂如何分配运动仍由现有底层控制器处理；它还不是让 π0.5 独立输出机体动作和关节动作的全身策略。只增加输入也不会自动使行为克隆优化能耗，需要用实测结果检验。
+
+## 2. 是否要重新采集 80 条
+
+先检查原始数据，不要只检查过去导出的训练数据。旧导出程序可能丢掉原始记录里已有的 UAV 字段。
+
+在装有项目依赖的环境中，从仓库根目录运行：
+
+```bash
+python scripts/data/audit_flight_state.py \
+  --dataset_roots /path/to/original/session \
+  --output /path/to/reports/flight_state_audit.json
+```
+
+这个检查读取所有数值帧，检查字段声明、维数、时间序列、非有限值和四元数。要做 23 维版本，再加 `--require_contacts`。
+
+- 如果原始 80 条数据的每帧都有真实、同步的四项 UAV 状态，直接重新导出并重新训练，**不必因为输入从 8 变成 21 维重新采集**。
+- 如果旧的训练导出缺这些字段，但原始记录有，重新导出即可。
+- 如果原始记录也没有速度，或只保留了末端状态，不能把补零当作真实飞行状态。需要找到同步遥测，或者用更新后的记录程序补采。仅靠重放控制指令通常不能保证恢复原轨迹中的每一帧观测。
+- 如果状态都有，但飞行几乎没有变化，数据格式可以使用；它可能不足以学到有意义的机臂配合。是否补采应由状态覆盖和评测误差决定，而不是机械地再录相同的 80 条。
+
+新采集请在原采集命令上添加 `--battery`，同时保留原来的任务、控制器、相机、成功筛选和示范协议。新记录程序会保留真实 UAV 状态。单独增加能耗评估不要求重新采集行为克隆示范；旧记录能否补算某个能源模型，取决于是否保存了该模型所需的物理量。
+
+按之前 `--state_keys ee_pos ee_quat gripper_width` 的采集方式，旧记录器没有另外保存 UAV 的四项状态。若原始文件检查也确认这一点，这一轮需要补采带遥测的示范。没有“增加 13 维就必须 80 条”的统计规则；继续使用 80 条，是为了先保持与原实验相同的数据预算。
+
+## 3. 更新代码与导出
+
+在现有仓库切到这次的独立分支，保留旧实验分支：
+
+```bash
+git fetch origin flight_state_baseline
+git switch flight_state_baseline
+```
+
+如果本地尚不存在此分支，可用 `git switch --track origin/flight_state_baseline`。已有未提交改动时，先检查工作区，不要覆盖改动。此实现不修改 `ext/openpi` 源码，依赖仓库原来固定的 OpenPI 版本。
+
+### 在 4090 上重新采集
+
+激活已有 `env_isaaclab` / AM-Bench 环境后，在仓库根目录运行。下面沿用最近的 compliant 接触模型；如果历史实验使用其他接触参数，应改成历史值，并在新旧输入两个对照中保持相同。先将 `--num_demos` 设为 `1` 验证飞行、记录和视频正常，再录制 80 条。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+export AMBENCH_GRIPPER_CONTACTS=1
+export AMBENCH_LEMON_CONTACT_MODEL=compliant
+export AMBENCH_LEMON_CONTACT_STIFFNESS=2000
+export AMBENCH_LEMON_CONTACT_DAMPING=10
+
+python scripts/data/record_demos_scripted.py \
+  --task LemonHarvesting-Am-FAHexa-Abs-PID-Direct-v0 \
+  --num_envs 1 \
+  --num_demos 80 \
+  --env_length_s 30 \
+  --step_hz 120 \
+  --state_keys ee_pos ee_quat gripper_width \
+  --camera_names ee_camera \
+  --task_prompt "pick the yellow lemon and place it in the bin" \
+  --dataset_root "$HOME/AMBench/datasets/raw/lemon_flight80" \
+  --battery \
+  --video \
+  --headless \
+  --device cuda:0
+```
+
+`observation.state` 仍为 8 维；无人机状态额外存入四个 `observation.base_*` 列，所以同一批数据能用于全部输入消融。录制结束打印的 `SESSION_ROOT` 是下面审计、导出命令的输入路径。能耗日志同时保存失败尝试，示范数据仍沿用默认仅保留成功回合的规则。
+
+### 导出同一批新数据
+
+在采集/转换环境运行导出；输出目录应与原始数据目录分开：
+
+```bash
+python scripts/data/export_lerobot_to_openpi.py \
+  --dataset_roots /path/to/original/session \
+  --repo_id am_bench/lemon_flight80 \
+  --output_root /path/to/exported-datasets/am_bench/lemon_flight80 \
+  --target_hz 20 \
+  --omit_base_image \
+  --include_flight_state
+```
+
+同一份输出同时可供 `ee` 和 `ee-flight` 训练；8 维对照会忽略 UAV 字段。接触力版本还要求源数据具有左右指接触力。导出会保留原来的提示词和 8 维动作标签；若以前使用了任务提示词映射，请使用相同的映射参数。
+
+采集环境与训练环境的 LeRobot 版本不同。导出仍使用仓库现有的 OpenPI v2.1 格式；把完整导出目录复制到训练机器后，再运行下面的命令。
+
+## 4. 训练前检查与重新训练
+
+以下命令在安装了 `ext/openpi` 及其依赖的学习环境中运行，工作目录为仓库根目录。`--data-root` 指向 `am_bench/...` 的父目录。它会在导入 LeRobot 之前设置 `HF_LEROBOT_HOME`。
+
+先计算 **21 维新统计量**。旧的 8 维统计量不能继续使用。
+
+```bash
+python scripts/flight_aware/run.py norm \
+  --variant ee-flight \
+  --data-root /path/to/exported-datasets
+
+python scripts/flight_aware/run.py check \
+  --variant ee-flight \
+  --data-root /path/to/exported-datasets
+```
+
+`norm` 读取全部帧，包括不足一个 batch 的最后几帧。恒定的悬停速度等通道允许零方差。`check` 在真实帧上检查原 8 维状态前缀、动作标签、训练/推理状态一致性、内部填充、token 长度；在数据存在变化的情况下，进一步检查单独改变新增状态是否改变状态 token。它不会将 token 变化解释为成功率提升。
+
+再从相同的 π0.5 原始预训练权重开始微调：
+
+```bash
+python scripts/flight_aware/run.py train \
+  --variant ee-flight \
+  --data-root /path/to/exported-datasets \
+  --weights /path/to/pi05_base_pytorch \
+  --exp-name ee-flight-fullft-10000-seed0 \
+  --steps 10000 \
+  --batch-size 8 \
+  --seed 0
+```
+
+权重目录应包含 `model.safetensors`。资产和训练输出路径沿用父配置；可以用 `--assets-base-dir` 和 `--checkpoint-base-dir` 显式指定，并在后续命令中保持一致。程序拒绝覆盖已有训练运行。恢复训练时使用相同参数并加 `--resume`。
+
+优先继承训练机已有的 `pi05_am_bench_lemon_compliant` 配置。如果干净的公开仓库中没有这个本地配置，则使用公开的 `pi05_am_bench_multitask_openpi_original_20hz_h50_ee_local_relative` 模板。使用的父配置、数据、输入模式、训练步数、种子、优化器和学习率写入 `input_manifest.json`。想固定父配置时，显式传 `--base-config`，并在 `norm`、`check`、`train`、`serve` 使用同一个值。
+
+**匹配对照必须重新训练。** 将以上三条命令的 `--variant ee-flight` 换成 `--variant ee`，训练的 `--exp-name` 换成 `ee-fullft-10000-seed0`，保持相同原始预训练权重、父配置、数据、训练步数、batch 和种子。每个版本有自己的归一化目录和 checkpoint 目录。比较接触力版本时，则对比 `force` 和 `force-flight`，不要把同时增加飞行状态和接触力的效果都归因于飞行状态。
+
+如果公开模板代替了历史训练机的配置，新的匹配对照仍有意义，但不能据此宣称严格复现了历史 50% 的结果。
+
+## 5. 推理与能耗评测
+
+学习机器启动新模型：
+
+```bash
+python scripts/flight_aware/run.py serve \
+  --variant ee-flight \
+  --checkpoint /path/to/checkpoints/pi05_am_bench_lemon_ee_flight/ee-flight-fullft-10000-seed0/10000 \
+  --port 8003 \
+  --device cuda:0 \
+  --serve-seed 2000
+```
+
+服务器读取 checkpoint 自带的归一化统计，并公开状态维度、输入字段顺序和坐标系。客户端在发送动作前检查这些信息。若学习机器和仿真机器不同，沿用现有 SSH 转发方式将服务器 `8003` 转发至仿真机器 `18003`。
+
+在 Isaac Lab 环境中，沿用原实验环境设置，添加 `--flight-aware --battery`。下面是 8 维 EE 动作环境的示例；任务、随机化及其他环境变量应与待比较实验保持一致：
+
+```bash
+python -m ambench_learn.policies.pi.eval \
+  --task LemonHarvesting-Am-FAHexa-Abs-PID-Direct-v0 \
+  --prompt "pick the yellow lemon and place it in the bin" \
+  --ee-only \
+  --flight-aware \
+  --battery \
+  --host localhost \
+  --port 18003 \
+  --num-rollouts 30 \
+  --episode-length-s 30 \
+  --seed 2000 \
+  --policy-target-hz 20 \
+  --n-action-steps 25 \
+  --headless \
+  --device cuda:0 \
+  --enable_cameras \
+  --output-dir /path/to/results/ee-flight-seed2000
+```
+
+`force-flight` 的服务端使用 `--variant force-flight`；客户端同时加 `--force-aware --flight-aware`，并保持 `AMBENCH_GRIPPER_CONTACTS=1`。8 维匹配对照连接 `ee` 服务端，不加这两个输入标志，但仍开启 `--battery`。
+
+本次的首要实验是同一组场景、初始状态和扰动种子下的 8 维与 21 维对照。除成功率外，应一起报告完成时间、每回合累计能耗和剩余电量；同时分开统计成功/失败回合，避免把提前失败造成的短时低能耗解释为方法更省电。电量参数和终止条件必须相同。
+
+**评测必须使用 FA-Hexa 等真实多旋翼机臂配置。** 名称中只有 `EE` 的任务是单独末端平台，不能用来检验无人机能耗或机臂协同；开启电量时程序会拒绝缺少旋翼参数的机器人。训练和评测还应继承同一套 compliant 接触设置，而不能只靠训练配置名称推断仿真环境设置。
+
+## 6. 电量如何模拟和记录
+
+电量按每个物理步的仿真时长积分。逐旋翼推力取自控制分配、可选饱和和旋翼动态处理之后的命令。采用近悬停的诱导功率近似：
+
+\[
+P_{\mathrm{rotor}}=\sum_i\frac{|T_i|^{3/2}}{\eta_r\sqrt{2\rho\pi R^2}},\quad
+P_{\mathrm{arm}}=\frac{\sum_j\max(\tau_j\dot q_j,0)}{\eta_a},\quad
+E_{k+1}=E_k+(P_{\mathrm{rotor}}+P_{\mathrm{arm}}+P_{\mathrm{idle}})\Delta t.
+\]
+
+旋翼关系来自 [Hoffmann 等的动力学研究](https://ai.stanford.edu/~gabeh/papers/Quadrotor_Dynamics_GNC07.pdf)，第 7–8 页式 (4)–(6)。机械臂项包含夹爪，是正机械功代理；Isaac Lab 的隐式执行器力矩本身也是近似值，不能当作实测电功率。
+
+默认仿真假设为容量 `100 Wh`、初始电量 `100%`、旋翼有效效率 `0.70`、机械臂效率 `0.70`、恒定电子设备功率 `10 W`。旋翼半径读取机器人配置，当前 FA-Hexa 为 `0.152 m`。这些参数随日志一起保存，可用 `--battery-capacity-wh`、`--battery-initial-soc`、`--battery-rotor-radius-m`、`--battery-rotor-efficiency`、`--battery-arm-efficiency`、`--battery-idle-power-w` 修改。缺少可靠关节功率时可明确使用 `--battery-no-arm-work`。
+
+例如，先设置 `--battery-capacity-wh 100 --battery-initial-soc 1.0`。每回合从这块相同的初始电池开始，回合内所有靠近、悬停、夹取、搬运操作连续扣能。不同方法必须使用同样参数。默认物理步长为 `1/120 s`，有控制降采样时仍逐物理步积分。
+
+| 文件 | 保存内容 |
+| --- | --- |
+| `energy_steps.csv` | 每回合初始状态，以及每个环境控制步结束后的累计 J、Wh、剩余 Wh、电量比例、仿真时长和功率分项 |
+| `energy_trials.jsonl` | 每次完整或中断尝试的最终电量、耗能、成功与否、终止原因；录制时还记录对应的已保存示范索引 |
+| `energy_summary.json` | 成功率、成功/失败回合分别的平均能耗、总耗能、包含失败代价的每成功一次总耗能 |
+| `energy_model.json` | 实际使用的能量模型、容量、效率、半径和积分规则 |
+
+评测中，每回合的电量结果也写入原评测结果的 `battery` 字段。采集日志位于 `SESSION_ROOT`，评测日志位于 `--output-dir`。`soc` 为 0–1，`soc_percent` 为百分数，`energy_used_j` 是累计能量；`power_w` 为最近物理步的功率，`peak_sampled_power_w` 为控制步边界采样的最大值，不保证捕获步内峰值。计算一段操作的能耗时取该段结束与开始的累计能量差。
+
+终止步使用仿真自动重置之前的快照，因此不会把新回合的满电误写成上一回合剩余电量。多环境独立计量，已经结束的评测回合不会继续累加其他环境等待期间的耗能。所有尝试都保留；中断回合与完整失败回合分别统计。
+
+本版本是**用于配对实验的能耗近似模型**。它尚未校准真实电池，不包含电压下降、高速前飞气动功率和静止关节保持电流等细节。电量耗尽只标记 `depleted`，不改变推力或结束任务；空电后继续累计的是能量需求。需要研究电量约束下的自主决策时，应再明确引入预算终止或返航策略。模拟时间不包含模型服务器推理等待，不能由这里的 J 数直接推导真实飞行续航。
+
+报告节能效果时，优先同时给出成功率、成功回合能耗以及 `total_energy_per_success_j`。最后一项定义为所有完整尝试的总耗能除以成功次数，包含失败代价；若没有成功，输出 `null`，不会伪装成 0。
+
+## 7. 验证范围
+
+轻量测试覆盖 UAV 字段验证、四元数等价性、四种状态维度、原动作和缓存的保留、实时数据封装以及服务器元数据不匹配。学习环境还提供使用真实 OpenPI 输入/输出变换的动作往返测试，无需加载模型权重。
+
+```bash
+python -m pytest -q \
+  source/ambench_learn/tests/policies/pi/test_flight_aware.py \
+  source/ambench_learn/tests/policies/pi/test_pi_eval_utils.py
+```
+
+这些测试和预检不代替 GPU 微调、Isaac 仿真回放或物理能耗校准。新 baseline 的成功率与节能效果需完成上述配对评测后再报告。
+
+本次提交准备阶段已通过 70 项 CPU 测试，包含真实 LeRobot 0.4.4 数据的录制与 120→20 Hz 导出；1 项依赖完整 OpenPI 环境的测试被跳过。另用固定 OpenPI 源码中的数据配置、输入/输出变换和真实 PaliGemma SentencePiece 分词器进行了四种模式的局部集成检查：状态维数及动作往返一致，单独改变新增速度分量能够改变状态 token。该检查替代了无关框架/存储/图像缩放依赖，属于局部源码集成验证，不代表完整模型推理已经跑通。

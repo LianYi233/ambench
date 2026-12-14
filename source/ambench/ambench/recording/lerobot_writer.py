@@ -12,7 +12,16 @@ import numpy as np
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.utils import write_info
 
-from ambench.gripper_contacts import CONTACT_FEATURE_NAMES, contact_feature_array, present_contact_features
+from ambench.flight_state import (
+    FLIGHT_STATE_DIMS,
+    FLIGHT_STATE_FRAME,
+    validate_flight_field,
+)
+from ambench.gripper_contacts import (
+    CONTACT_FEATURE_NAMES,
+    contact_feature_array,
+    present_contact_features,
+)
 
 from .dataset_common import (
     EpisodeWriterProtocol,
@@ -63,6 +72,11 @@ class LeRobotSessionWriter:
             "action": build_action_vector(action),
             "task": self.task_prompt,
         }
+        # Keep measured base telemetry independently of the chosen policy state.
+        # One collection can then support both EE-only and flight-aware ablations.
+        if all(key in obs for key in FLIGHT_STATE_DIMS):
+            for key in FLIGHT_STATE_DIMS:
+                frame["observation." + key] = validate_flight_field(key, to_numpy_array(obs[key]))
         for key in sorted(present_contact_features(obs)):
             frame["observation." + key] = contact_feature_array(key, to_numpy_array(obs[key]))
         for camera_name, image in (images or {}).items():
@@ -103,6 +117,9 @@ class LeRobotSessionWriter:
         self._dataset.meta.info.setdefault("ambench", {})
         self._dataset.meta.info["ambench"]["action_semantics"] = resolve_action_semantics_from_env_cfg(self.env_cfg)
         self._dataset.meta.info["ambench"]["state_keys"] = list(self.state_keys)
+        if all("observation." + key in features for key in FLIGHT_STATE_DIMS):
+            self._dataset.meta.info["ambench"]["flight_state_fields"] = list(FLIGHT_STATE_DIMS)
+            self._dataset.meta.info["ambench"]["flight_state_frame"] = FLIGHT_STATE_FRAME
         if present_contact_features(features, "observation."):
             self._dataset.meta.info["ambench"]["gripper_contacts"] = {
                 "sensor": "PhysX filtered rigid-body normal contact force",

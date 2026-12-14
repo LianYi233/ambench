@@ -19,8 +19,16 @@ from datasets import Dataset, Features, Image, Sequence, Value
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.utils.constants import HF_LEROBOT_HOME
 
-from ambench.gripper_contacts import CONTACT_FEATURE_NAMES, contact_feature_array, present_contact_features
-
+from ambench.flight_state import (
+    FLIGHT_STATE_DIMS,
+    FLIGHT_STATE_FRAME,
+    validate_flight_field,
+)
+from ambench.gripper_contacts import (
+    CONTACT_FEATURE_NAMES,
+    contact_feature_array,
+    present_contact_features,
+)
 from ambench_learn.data.action_resampling import (
     BASE_JOINT_ABSOLUTE,
     EE_ABSOLUTE,
@@ -44,6 +52,8 @@ STATE_KEY_DIMS = {
     "arm_joint_pos": 4,
     "base_pos": 3,
     "base_quat": 4,
+    "base_lin_vel": 3,
+    "base_ang_vel": 3,
 }
 
 
@@ -179,6 +189,8 @@ def resolve_state_keys(info: dict[str, Any], state_dim: int, action_semantics: s
         )
     if not isinstance(state_keys, list) or not all(isinstance(key, str) for key in state_keys):
         raise ValueError(f"Expected ambench.state_keys to be a list of strings. Got {state_keys!r}.")
+    if len(state_keys) != len(set(state_keys)):
+        raise ValueError("observation.state contains duplicated state keys.")
     unknown = [key for key in state_keys if key not in STATE_KEY_DIMS]
     if unknown:
         raise ValueError(f"Unsupported observation.state keys for OpenPI export: {unknown}")
@@ -186,6 +198,38 @@ def resolve_state_keys(info: dict[str, Any], state_dim: int, action_semantics: s
     if expected_dim != state_dim:
         raise ValueError(f"state_keys imply dimension {expected_dim}, but observation.state has dimension {state_dim}.")
     return state_keys
+
+
+def flight_sources(info: dict[str, Any]) -> dict[str, str]:
+    """Require recorded flight telemetry before creating a flight-conditioned export."""
+    features = info["features"]
+    shape = features["observation.state"]["shape"]
+    if len(shape) != 1:
+        raise ValueError("Expected a vector observation.state.")
+    state_keys = resolve_state_keys(info, int(shape[0]), EE_ABSOLUTE)
+    action_semantics = dataset_metadata(info).get("action_semantics", EE_ABSOLUTE)
+    if action_semantics != EE_ABSOLUTE or tuple(features["action"]["shape"]) != (8,):
+        raise ValueError("The flight-conditioned baseline requires the original 8D absolute EE action.")
+    if not {"ee_pos", "ee_quat", "gripper_width"}.issubset(state_keys):
+        raise ValueError("Flight-conditioned EE export requires measured ee_pos, ee_quat and gripper_width.")
+    frame = dataset_metadata(info).get("flight_state_frame", FLIGHT_STATE_FRAME)
+    if frame != FLIGHT_STATE_FRAME:
+        raise ValueError(f"Flight telemetry uses frame {frame!r}, expected {FLIGHT_STATE_FRAME!r}.")
+    sources = {}
+    for key, width in FLIGHT_STATE_DIMS.items():
+        full_key = "observation." + key
+        if full_key in features:
+            if tuple(features[full_key]["shape"]) != (width,):
+                raise ValueError(f"{full_key} must have shape ({width},).")
+            sources[key] = full_key
+        elif key in state_keys:
+            sources[key] = "observation.state"
+        else:
+            raise ValueError(
+                f"Missing recorded flight field {key!r}. Re-export a richer raw dataset or record measured "
+                "base pose and velocities. Flight states cannot be recovered from EE actions or zero-filled."
+            )
+    return sources
 
 
 def openpi_frame(
@@ -200,6 +244,7 @@ def openpi_frame(
     task_prompt: str,
     task_prompt_map: dict[str, str],
     require_task_prompt_map: bool,
+    include_flight_state: bool = False,
 ) -> dict[str, Any]:
     state = to_numpy(item["observation.state"]).astype(np.float32, copy=False).reshape(-1)
     action = to_numpy(item["action"]).astype(np.float32, copy=False).reshape(-1)
@@ -246,6 +291,27 @@ def openpi_frame(
         )
     for key in sorted(present_contact_features(item, "observation.")):
         frame[key] = contact_feature_array(key, to_numpy(item["observation." + key]))
+    if include_flight_state:
+        if action_semantics != EE_ABSOLUTE:
+            raise ValueError("The flight-conditioned baseline retains the 8D absolute EE action contract.")
+        if not np.isfinite(state).all() or not np.isfinite(action).all():
+            raise ValueError("Flight-conditioned export requires finite measured EE states and actions.")
+        declared_frame = dataset_metadata(info).get("flight_state_frame", FLIGHT_STATE_FRAME)
+        if declared_frame != FLIGHT_STATE_FRAME:
+            raise ValueError(f"Unsupported flight_state_frame {declared_frame!r}.")
+        for key in FLIGHT_STATE_DIMS:
+            full_key = "observation." + key
+            if full_key in item:
+                value = validate_flight_field(key, to_numpy(item[full_key]))
+                if key in state_parts:
+                    duplicate = validate_flight_field(key, state_parts[key])
+                    if not np.allclose(value, duplicate, rtol=1e-5, atol=1e-6):
+                        raise ValueError(f"Conflicting {key} telemetry in observation.state and {full_key}.")
+            elif key in state_parts:
+                value = validate_flight_field(key, state_parts[key])
+            else:
+                raise KeyError(f"Missing measured flight field {key!r} in this frame.")
+            frame[key] = value
     if include_base_image:
         frame["base_image"] = image_from_item(item, base_image_key)
     return frame
@@ -268,7 +334,11 @@ def build_features(sample_frame: dict[str, Any]) -> dict[str, dict[str, Any]]:
             features[key] = {
                 "dtype": "float32",
                 "shape": tuple(array.shape),
-                "names": list(CONTACT_FEATURE_NAMES[key]) if key in CONTACT_FEATURE_NAMES else [f"{key}_{index}" for index in range(array.size)],
+                "names": (
+                    list(CONTACT_FEATURE_NAMES[key])
+                    if key in CONTACT_FEATURE_NAMES
+                    else [f"{key}_{index}" for index in range(array.size)]
+                ),
             }
     return features
 
@@ -466,6 +536,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--task_prompt", default="", help="Prompt override for every exported frame.")
     parser.add_argument("--task_prompt_map", type=Path, default=None, help="JSON mapping from source tasks to prompts.")
     parser.add_argument(
+        "--include_flight_state",
+        action="store_true",
+        help="Preserve measured base pose and velocities for the 21D/23D flight-conditioned EE baseline.",
+    )
+    parser.add_argument(
         "--require_task_prompt_map",
         action="store_true",
         help="Fail when a source task is absent from --task_prompt_map.",
@@ -479,13 +554,21 @@ def main() -> None:
     if args.require_task_prompt_map and args.task_prompt_map is None and not args.task_prompt:
         raise ValueError("--require_task_prompt_map requires --task_prompt_map unless --task_prompt is set.")
 
+    resolved_roots = [resolve_dataset_root(path) for path in args.dataset_roots]
+    if args.include_flight_state:
+        for root in resolved_roots:
+            flight_sources(json.loads((root / "meta" / "info.json").read_text(encoding="utf-8")))
+
     output_root = (args.output_root or (Path(HF_LEROBOT_HOME) / args.repo_id)).expanduser().resolve()
+    if any(
+        output_root == root or output_root in root.parents or root in output_root.parents for root in resolved_roots
+    ):
+        raise ValueError("The output dataset must be separate from every source dataset.")
     if output_root.exists():
         if not args.overwrite:
             raise FileExistsError(f"Output dataset already exists: {output_root}. Pass --overwrite to replace it.")
         shutil.rmtree(output_root)
 
-    resolved_roots = [resolve_dataset_root(path) for path in args.dataset_roots]
     prompt_map = load_task_prompt_map(args.task_prompt_map)
     output_dataset: OpenPIV21Writer | None = None
     output_action_semantics: str | None = None
@@ -531,6 +614,7 @@ def main() -> None:
             "raw_frames": int(raw_dataset.num_frames),
             "logical_frames": sum(episode.logical_length for episode in episodes),
             "lemon_contact_model": dataset_metadata(info).get("lemon_contact_model"),
+            "flight_sources": flight_sources(info) if args.include_flight_state else {},
         })
 
         for episode in episodes:
@@ -548,6 +632,7 @@ def main() -> None:
                     task_prompt=args.task_prompt,
                     task_prompt_map=prompt_map,
                     require_task_prompt_map=args.require_task_prompt_map,
+                    include_flight_state=args.include_flight_state,
                 )
                 if output_dataset is None:
                     output_dataset = OpenPIV21Writer(
@@ -562,6 +647,9 @@ def main() -> None:
                             "lerobot_version": OPENPI_LEROBOT_VERSION,
                             "include_base_image": not args.omit_base_image,
                             "gripper_contact_features": sorted(contact_keys),
+                            "include_flight_state": args.include_flight_state,
+                            "flight_state_fields": list(FLIGHT_STATE_DIMS) if args.include_flight_state else [],
+                            "flight_state_frame": FLIGHT_STATE_FRAME if args.include_flight_state else None,
                         },
                     )
                 frames.append(frame)
@@ -578,6 +666,7 @@ def main() -> None:
                 "repo_id": args.repo_id,
                 "target_hz": int(args.target_hz),
                 "include_base_image": not args.omit_base_image,
+                "include_flight_state": args.include_flight_state,
                 "sources": reports,
             },
             indent=2,

@@ -10,10 +10,12 @@ import numpy as np
 import pytest
 import torch
 
+from ambench.flight_state import FLIGHT_STATE_DIMS, FLIGHT_STATE_FRAME
 from ambench_learn.data.action_semantics import BASE_JOINT_ABSOLUTE, EE_ABSOLUTE
 from ambench_learn.policies.pi.eval_utils import (
     build_openpi_example,
     expand_policy_actions,
+    validate_openpi_state_metadata,
 )
 
 
@@ -120,3 +122,53 @@ def test_openpi_action_expansion_rejects_environment_dimension_mismatch() -> Non
             n_action_steps=1,
             action_execution_stride=1,
         )
+
+
+def test_flight_aware_live_example_transmits_all_measured_fields() -> None:
+    fields = {
+        "ee_pos": torch.tensor([1.0, 2.0, 3.0]),
+        "ee_quat": torch.tensor([1.0, 0.0, 0.0, 0.0]),
+        "gripper_width": torch.tensor([0.04]),
+        "base_pos": torch.tensor([4.0, 5.0, 6.0]),
+        "base_quat": torch.tensor([-1.0, 0.0, 0.0, 0.0]),
+        "base_lin_vel": torch.tensor([0.1, 0.2, 0.3]),
+        "base_ang_vel": torch.tensor([0.4, 0.5, 0.6]),
+    }
+    example = build_openpi_example(
+        {"policy": [fields]}, _env(8), env_index=0, action_semantics=EE_ABSOLUTE, prompt="pick", flight_aware=True
+    )
+    for name in FLIGHT_STATE_DIMS:
+        np.testing.assert_array_equal(example["am_bench/" + name], fields[name].numpy())
+    del fields["base_lin_vel"]
+    with pytest.raises(KeyError, match="base_lin_vel"):
+        build_openpi_example(
+            {"policy": [fields]}, _env(8), env_index=0, action_semantics=EE_ABSOLUTE, prompt="pick", flight_aware=True
+        )
+
+
+@pytest.mark.parametrize("force, dimension", [(False, 21), (True, 23)])
+def test_flight_metadata_rejects_wrong_mode_order_and_frame(force: bool, dimension: int) -> None:
+    metadata = {
+        "force_aware": force,
+        "flight_aware": True,
+        "state_dim": dimension,
+        "flight_state_fields": list(FLIGHT_STATE_DIMS),
+        "flight_state_frame": FLIGHT_STATE_FRAME,
+    }
+    validate_openpi_state_metadata(metadata, force_aware=force, flight_aware=True)
+    for wrong in (
+        {"state_dim": 8},
+        {"flight_aware": False},
+        {"force_aware": not force},
+        {"flight_state_fields": list(reversed(FLIGHT_STATE_DIMS))},
+        {"flight_state_frame": "body_axes"},
+    ):
+        with pytest.raises(ValueError):
+            validate_openpi_state_metadata({**metadata, **wrong}, force_aware=force, flight_aware=True)
+
+
+def test_legacy_server_metadata_remains_compatible() -> None:
+    validate_openpi_state_metadata({})
+    validate_openpi_state_metadata({"force_aware": True, "state_dim": 10}, force_aware=True)
+    with pytest.raises(ValueError, match="flight_aware"):
+        validate_openpi_state_metadata({"flight_aware": True})

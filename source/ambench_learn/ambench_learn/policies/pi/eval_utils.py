@@ -11,6 +11,12 @@ from typing import Any
 import numpy as np
 import torch
 
+from ambench.flight_state import (
+    FLIGHT_STATE_DIM,
+    FLIGHT_STATE_DIMS,
+    FLIGHT_STATE_FRAME,
+    validate_flight_field,
+)
 from ambench.utils.camera_utils import get_camera_rgb
 from ambench.utils.image_processing import prepare_rgb_image
 from ambench_learn.data.action_resampling import (
@@ -152,9 +158,12 @@ def build_openpi_example(
     action_semantics: str,
     prompt: str,
     force_aware: bool = False,
+    flight_aware: bool = False,
 ) -> dict:
     """Build an EE or BaseJoint OpenPI example from measured observations."""
     obs_i = raw_obs["policy"][env_index]
+    if flight_aware and action_semantics != EE_ABSOLUTE:
+        raise ValueError("The flight-aware input baseline requires the existing 8D EE absolute action interface.")
 
     # Prefer the measured policy observation, with live joint state as fallback.
     if "gripper_width" in obs_i:
@@ -185,13 +194,44 @@ def build_openpi_example(
 
     if force_aware:
         if "gripper_contact_force_n" not in obs_i:
-            raise KeyError("Force-aware policy requires live gripper_contact_force_n; enable AMBENCH_GRIPPER_CONTACTS=1.")
+            raise KeyError(
+                "Force-aware policy requires live gripper_contact_force_n; enable AMBENCH_GRIPPER_CONTACTS=1."
+            )
         force = _tensor_to_numpy(obs_i["gripper_contact_force_n"], shape=(2,))
         if not np.isfinite(force).all() or (force < 0).any():
             raise ValueError(f"Invalid measured left/right contact force: {force}")
         example["am_bench/gripper_contact_force_n"] = force
 
+    if flight_aware:
+        for name, dimension in FLIGHT_STATE_DIMS.items():
+            if name not in obs_i:
+                raise KeyError(f"Flight-aware policy requires live measured {name}.")
+            value = _tensor_to_numpy(obs_i[name], shape=(dimension,))
+            example["am_bench/" + name] = validate_flight_field(name, value)
+
     with contextlib.suppress(AttributeError, KeyError):
         example["am_bench/base_image"] = prepare_rgb_image(get_camera_rgb(env.unwrapped, "base_camera", env_index))
 
     return example
+
+
+def validate_openpi_state_metadata(metadata: dict, *, force_aware: bool = False, flight_aware: bool = False) -> None:
+    """Reject mismatched input modes before the first simulator action.
+
+    Legacy EE/BaseJoint servers can omit state metadata when neither enriched
+    input mode is requested. A flight-aware server must explicitly declare
+    the same field order and reference frame used by this client.
+    """
+    for name, enabled in (("force_aware", force_aware), ("flight_aware", flight_aware)):
+        advertised = metadata.get(name, False)
+        if not isinstance(advertised, bool) or advertised != enabled:
+            raise ValueError(f"Policy server {name}={advertised!r}, but evaluation requested {enabled}.")
+    if force_aware or flight_aware:
+        expected = 8 + 2 * force_aware + FLIGHT_STATE_DIM * flight_aware
+        if metadata.get("state_dim") != expected:
+            raise ValueError(f"Expected policy state_dim={expected}, got {metadata.get('state_dim')!r}.")
+    if flight_aware:
+        if metadata.get("flight_state_fields") != list(FLIGHT_STATE_DIMS):
+            raise ValueError("Policy server flight-state field order does not match the evaluation client.")
+        if metadata.get("flight_state_frame") != FLIGHT_STATE_FRAME:
+            raise ValueError("Policy server flight-state coordinate frame does not match the evaluation client.")

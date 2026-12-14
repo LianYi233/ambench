@@ -12,7 +12,12 @@ from typing import Any, Protocol
 import numpy as np
 import torch
 
-from ambench.gripper_contacts import CONTACT_FEATURE_NAMES, contact_feature_array, present_contact_features
+from ambench.flight_state import FLIGHT_STATE_DIMS, validate_flight_field
+from ambench.gripper_contacts import (
+    CONTACT_FEATURE_NAMES,
+    contact_feature_array,
+    present_contact_features,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +150,18 @@ def build_lerobot_features(
             "names": [f"action_{idx}" for idx in range(action.shape[-1])],
         },
     }
+
+    for key in FLIGHT_STATE_DIMS:
+        full_key = "observation." + key
+        if full_key not in sample_frame:
+            continue
+        array = validate_flight_field(key, sample_frame[full_key])
+        axes = ("w", "x", "y", "z") if key == "base_quat" else ("x", "y", "z")
+        features[full_key] = {
+            "dtype": "float32",
+            "shape": tuple(array.shape),
+            "names": [key + "_" + axis for axis in axes],
+        }
 
     for key in sorted(present_contact_features(sample_frame, "observation.")):
         full_key = "observation." + key

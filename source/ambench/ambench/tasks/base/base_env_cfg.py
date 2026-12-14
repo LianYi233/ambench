@@ -22,6 +22,7 @@ from isaaclab.utils.noise import (
     NoiseModelWithAdditiveBiasCfg,
 )
 
+from ambench.robots.battery import BatteryCfg
 from ambench.tasks.base.robot_profiles import RobotProfileCfg
 
 
@@ -69,6 +70,9 @@ class BaseEnvCfg(DirectRLEnvCfg):
     enable_saturation: bool = False
     enable_aerodynamic_effects: bool = False
     enable_wind_effect: bool = False
+
+    # Monitoring only: excluded from policy observations and task termination.
+    battery: BatteryCfg = BatteryCfg()
 
     action_noise_model: NoiseModelCfg | NoiseModelWithAdditiveBiasCfg | None = None
     observation_noise_model: NoiseModelCfg | NoiseModelWithAdditiveBiasCfg | None = None

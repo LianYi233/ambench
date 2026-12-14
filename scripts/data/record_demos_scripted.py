@@ -32,6 +32,8 @@ from pathlib import Path
 from _record_cli import add_dataset_export_args, resolve_dataset_output_dir
 from isaaclab.app import AppLauncher
 
+from ambench.energy_logging import EnergyLog, add_battery_args, configure_battery
+
 # Add argparse arguments before extending them with AppLauncher options.
 parser = argparse.ArgumentParser(description="Record demonstrations for Isaac Lab environments.")
 parser.add_argument("--num_envs", type=int, default=None, help="Number of environments to simulate.")
@@ -79,6 +81,7 @@ parser.add_argument(
     ),
 )
 add_dataset_export_args(parser)
+add_battery_args(parser)
 
 # Append AppLauncher CLI args before parsing.
 AppLauncher.add_app_launcher_args(parser)
@@ -293,6 +296,7 @@ def run_simulation_loop(
     PolicyClass: type[BasePolicy],
     rate_limiter: RateLimiter | None,
     num_envs: int,
+    energy_log: EnergyLog | None = None,
 ) -> int:
     """Run the main simulation loop for collecting demonstrations.
 
@@ -315,6 +319,12 @@ def run_simulation_loop(
     print("[INFO]: Resetting environments before scripted recording loop...", flush=True)
     obs, _ = env.reset()
     print("[INFO]: Initial environment reset complete.", flush=True)
+    trial_ids = list(range(num_envs))
+    next_trial_id = num_envs
+    saved_episode_count = 0
+    if energy_log is not None:
+        for env_id in range(num_envs):
+            energy_log.start(trial_ids[env_id], env_id, env.unwrapped.battery.snapshot())
 
     policies: list[BasePolicy] = []
     # Instantiate one policy per environment for independent state tracking.
@@ -324,7 +334,7 @@ def run_simulation_loop(
 
     env_unwrapped = env.unwrapped
     action_adapter = BaseJointActionAdapter(env_unwrapped)
-    with contextlib.suppress(KeyboardInterrupt) and torch.inference_mode():
+    with contextlib.suppress(KeyboardInterrupt), torch.inference_mode():
         loop_step_count = 0
         while simulation_app.is_running():
             loop_step_count += 1
@@ -343,12 +353,30 @@ def run_simulation_loop(
             recorder.add_step(obs["policy"], actions)
             obv = env.step(actions)
             obs, reward, terminated, truncated, info = obv
+            if energy_log is not None:
+                for env_id in range(num_envs):
+                    energy_log.sample(trial_ids[env_id], info["battery"])
             # Handle termination and truncation for each environment.
             envs_to_reset = []
             for env_id in range(num_envs):
                 reset_needed = process_success_condition(recorder, obv, env_id)
                 if reset_needed:
                     envs_to_reset.append(env_id)
+                    episode_success = bool(terminated[env_id].item())
+                    episode_saved = episode_success or args_cli.save_failed_episodes
+                    if energy_log is not None:
+                        battery = energy_log.finish(
+                            trial_ids[env_id],
+                            success=episode_success,
+                            termination_reason="success" if episode_success else "timeout",
+                            saved_episode_index=saved_episode_count if episode_saved else None,
+                        )
+                        print(
+                            f"  [Env {env_id}] Energy: {battery['energy_used_j']:.1f} J; battery:"
+                            f" {battery['soc_percent']:.2f}%"
+                        )
+                    if episode_saved:
+                        saved_episode_count += 1
 
             # Reset recorder and policy state for environments that finished.
             if len(envs_to_reset) > 0:
@@ -370,6 +398,12 @@ def run_simulation_loop(
             # Stop if the simulator has been stopped externally.
             if env.unwrapped.sim.is_stopped():
                 break
+
+            if energy_log is not None:
+                for env_id in envs_to_reset:
+                    trial_ids[env_id] = next_trial_id
+                    next_trial_id += 1
+                    energy_log.start(trial_ids[env_id], env_id, env.unwrapped.battery.snapshot())
 
             # Maintain the requested stepping rate when configured.
             if rate_limiter:
@@ -409,6 +443,7 @@ def main() -> None:
         logger.error(f"Failed to parse environment configuration: {e}")
         raise SystemExit(1) from e
     env_cfg.episode_length_s = args_cli.env_length_s
+    configure_battery(env_cfg, args_cli)
 
     # Ensure rendering happens during internal resets to prevent stale observations.
     if hasattr(env_cfg, "num_rerenders_on_reset"):
@@ -472,24 +507,31 @@ def main() -> None:
         print(f"[INFO]: Recording video at {fps} FPS with playback speed {playback_speed}x")
 
     # Run the recording loop.
-    total_recorded_demo_count = run_simulation_loop(env, recorder, PolicyClass, rate_limiter, env.num_envs)
+    energy_log = EnergyLog(output_dir_path, model=env.battery.config_dict()) if args_cli.battery else None
+    try:
+        total_recorded_demo_count = run_simulation_loop(
+            env, recorder, PolicyClass, rate_limiter, env.num_envs, energy_log
+        )
+    finally:
+        if energy_log is not None:
+            energy_log.close()
+        # Emit explicit stage markers so pipeline logs show where shutdown fails.
+        try:
+            print("Finalizing dataset recorder...")
+            recorder.close()
+            print("Dataset recorder finalized.")
+        finally:
+            print("Closing environment...")
+            env.close()
+            print("Environment closed.")
 
-    # Emit explicit stage markers so pipeline logs show where shutdown fails.
-    print("Finalizing dataset recorder...")
-    recorder.close()
-    print("Dataset recorder finalized.")
-
-    print("Closing environment...")
-    env.close()
-    print("Environment closed.")
-
-    print(f"\n{'='*80}")
+    print(f"\n{'=' * 80}")
     print(f"Recording session completed with {total_recorded_demo_count} successful demonstrations")
     print(f"Episodes saved to: {output_dir_path}")
     print(f"SESSION_ROOT={output_dir_path}")
     if recorder.canonical_output_dir != output_dir_path:
         print(f"Canonical LeRobot dataset: {recorder.canonical_output_dir}")
-    print(f"{'='*80}\n")
+    print(f"{'=' * 80}\n")
 
 
 if __name__ == "__main__":
