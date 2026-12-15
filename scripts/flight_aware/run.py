@@ -21,13 +21,9 @@ OPENPI = ROOT / "ext" / "openpi"
 for package_path in (ROOT / "source" / "ambench", OPENPI / "src", OPENPI / "scripts"):
     sys.path.insert(0, str(package_path))
 
+import distributed_runtime as runtime  # noqa: E402
+from ambench.flight_state import FLIGHT_STATE_DIMS, FLIGHT_STATE_FRAME, assemble_flight_state  # noqa: E402
 from inputs import FORCE_FIELD, FORCE_KEY, VARIANTS  # noqa: E402
-
-from ambench.flight_state import (  # noqa: E402
-    FLIGHT_STATE_DIMS,
-    FLIGHT_STATE_FRAME,
-    assemble_flight_state,
-)
 
 
 def dataset_path(cfg) -> Path:
@@ -54,7 +50,17 @@ def dataset_path(cfg) -> Path:
     return path
 
 
-def run_manifest(cfg) -> dict:
+def normalization_context(cfg, path: Path) -> dict:
+    """Normalization depends on input semantics and data, not the GPU count."""
+    return {
+        "policy_metadata": cfg.policy_metadata,
+        "dataset_id": cfg.data.repo_id,
+        "dataset": runtime.dataset_identity(path),
+        "action_horizon": cfg.model.action_horizon,
+    }
+
+
+def run_manifest(cfg, launch: runtime.DistributedLaunch, path: Path, norm_digest: str) -> dict:
     """Record comparison-critical settings without serializing runtime objects."""
     return {
         **cfg.policy_metadata,
@@ -62,7 +68,11 @@ def run_manifest(cfg) -> dict:
         "exp_name": cfg.exp_name,
         "seed": cfg.seed,
         "batch_size": cfg.batch_size,
+        **launch.manifest(cfg.batch_size),
+        "dataset": runtime.dataset_identity(path),
+        "normalization_sha256": norm_digest,
         "num_train_steps": cfg.num_train_steps,
+        "num_workers_per_rank": cfg.num_workers,
         "pytorch_training_precision": cfg.pytorch_training_precision,
         "pytorch_weight_path": cfg.pytorch_weight_path,
         "action_horizon": cfg.model.action_horizon,
@@ -79,7 +89,7 @@ def compute_norm(cfg) -> None:
     from openpi.shared import normalize
     from openpi.training import data_loader
 
-    dataset_path(cfg)
+    path = dataset_path(cfg)
     dc = cfg.data.create(cfg.assets_dirs, cfg.model)
     raw_dataset = data_loader.create_torch_dataset(dc, cfg.model.action_horizon, cfg.model)
     dataset = data_loader.TransformedDataset(
@@ -102,7 +112,7 @@ def compute_norm(cfg) -> None:
     output = cfg.assets_dirs / cfg.data.repo_id
     normalize.save(output, {key: accumulator.get_statistics() for key, accumulator in accumulators.items()})
     validate_stats(output, cfg.policy_metadata["state_dim"])
-    (output / "input_manifest.json").write_text(json.dumps({**run_manifest(cfg), "frames_seen": frames_seen}, indent=2))
+    runtime.write_normalization_manifest(output, normalization_context(cfg, path), frames_seen)
     print(f"[OK] {frames_seen} frames; state={cfg.policy_metadata['state_dim']}D, action=8D; stats={output}")
 
 
@@ -112,8 +122,10 @@ def check(cfg) -> None:
     from openpi import transforms
     from openpi.training import data_loader
 
-    dataset_path(cfg)
-    stats = validate_stats(cfg.assets_dirs / cfg.data.repo_id, cfg.policy_metadata["state_dim"])
+    path = dataset_path(cfg)
+    stats_dir = cfg.assets_dirs / cfg.data.repo_id
+    stats = validate_stats(stats_dir, cfg.policy_metadata["state_dim"])
+    runtime.verify_normalization_manifest(stats_dir, normalization_context(cfg, path))
     dc = cfg.data.create(cfg.assets_dirs, cfg.model)
     dataset = data_loader.create_torch_dataset(dc, cfg.model.action_horizon, cfg.model)
     repack = transforms.compose(dc.repack_transforms.inputs)
@@ -196,30 +208,68 @@ def check(cfg) -> None:
 
 
 def train(cfg) -> None:
-    """Launch the pinned PyTorch trainer after data and checkpoint checks."""
+    """Reuse pinned OpenPI DDP, with synchronized checks before model loading."""
+    import torch
     import train_pytorch
     from flight_aware import validate_stats
 
-    dataset_path(cfg)
-    validate_stats(cfg.assets_dirs / cfg.data.repo_id, cfg.policy_metadata["state_dim"])
-    if not cfg.resume and (
-        not cfg.pytorch_weight_path or not (Path(cfg.pytorch_weight_path) / "model.safetensors").is_file()
-    ):
-        raise FileNotFoundError("Pass --weights pointing to the original pretrained Pi0.5 PyTorch directory.")
-    manifest_file = cfg.checkpoint_dir / "input_manifest.json"
-    if cfg.resume:
-        if not manifest_file.is_file():
-            raise FileNotFoundError("Resume requires this baseline's input_manifest.json and a saved checkpoint.")
-        if json.loads(manifest_file.read_text()) != run_manifest(cfg):
-            raise ValueError("Resume settings do not match the existing run manifest.")
-    elif int(os.environ.get("RANK", "0")) == 0:
-        if cfg.checkpoint_dir.exists() and any(cfg.checkpoint_dir.iterdir()):
-            raise FileExistsError(f"Refusing to overwrite an existing run: {cfg.checkpoint_dir}")
-        cfg.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        manifest_file.write_text(json.dumps(run_manifest(cfg), indent=2))
+    launch = runtime.DistributedLaunch.from_environment(os.environ)
+    launch.validate("train", cfg.batch_size)
+    if launch.world_size > 1 and (not torch.cuda.is_available() or launch.local_rank >= torch.cuda.device_count()):
+        raise RuntimeError("Each torchrun rank needs a visible CUDA device; check CUDA_VISIBLE_DEVICES.")
     train_pytorch.init_logging()
-    print(json.dumps(run_manifest(cfg), indent=2), flush=True)
-    train_pytorch.train_loop(cfg)
+    # Pinned setup_ddp is idempotent; train_loop reuses this process group.
+    use_ddp, _, _ = train_pytorch.setup_ddp()
+    dist = torch.distributed
+    try:
+        status = {"error": None, "manifest": None}
+        try:
+            path = dataset_path(cfg)
+            stats_dir = cfg.assets_dirs / cfg.data.repo_id
+            validate_stats(stats_dir, cfg.policy_metadata["state_dim"])
+            norm_digest = runtime.verify_normalization_manifest(stats_dir, normalization_context(cfg, path))
+            if not cfg.resume and (
+                not cfg.pytorch_weight_path or not (Path(cfg.pytorch_weight_path) / "model.safetensors").is_file()
+            ):
+                raise FileNotFoundError("Pass --weights pointing to the original pretrained Pi0.5 PyTorch directory.")
+            status["manifest"] = run_manifest(cfg, launch, path, norm_digest)
+        except Exception as exc:
+            status["error"] = f"{type(exc).__name__}: {exc}"
+        statuses = [status]
+        if use_ddp:
+            statuses = [None] * launch.world_size
+            dist.all_gather_object(statuses, status)
+        failures = [f"rank {rank}: {entry['error']}" for rank, entry in enumerate(statuses) if entry["error"]]
+        if failures:
+            raise RuntimeError("Training preflight failed: " + "; ".join(failures))
+        manifest = statuses[0]["manifest"]
+        if any(entry["manifest"] != manifest for entry in statuses):
+            raise ValueError("Training ranks disagree on the dataset, normalization or training settings.")
+
+        # A rank-0 filesystem error must reach every rank before any enters DDP.
+        preparation_error = [None]
+        if launch.rank == 0:
+            try:
+                runtime.prepare_checkpoint_directory(cfg.checkpoint_dir, manifest, resume=cfg.resume)
+            except Exception as exc:
+                preparation_error[0] = f"{type(exc).__name__}: {exc}"
+        if use_ddp:
+            dist.broadcast_object_list(preparation_error, src=0)
+        if preparation_error[0] is not None:
+            raise RuntimeError(preparation_error[0])
+        if launch.rank == 0:
+            print(json.dumps(manifest, indent=2), flush=True)
+            print(
+                f"[TRAIN] {launch.world_size} rank(s), global batch={cfg.batch_size}, "
+                f"per-device batch={cfg.batch_size // launch.world_size}, steps={cfg.num_train_steps}",
+                flush=True,
+            )
+        train_pytorch.train_loop(cfg)
+    finally:
+        # The upstream trainer destroys the group on success. On preflight or
+        # training errors, avoid its final barrier, which would wait for peers.
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def serve(cfg, *, port: int, checkpoint: str | None, device: str, seed: int) -> None:
@@ -238,7 +288,11 @@ def serve(cfg, *, port: int, checkpoint: str | None, device: str, seed: int) -> 
         for key, value in cfg.policy_metadata.items():
             if saved.get(key) != value:
                 raise ValueError(f"Checkpoint input manifest differs on {key}: {saved.get(key)!r} != {value!r}")
-    stats = validate_stats(ckpt / "assets" / cfg.data.repo_id, cfg.policy_metadata["state_dim"])
+    stats_dir = ckpt / "assets" / cfg.data.repo_id
+    stats = validate_stats(stats_dir, cfg.policy_metadata["state_dim"])
+    if manifest_file.is_file() and saved.get("normalization_sha256"):
+        if runtime.normalization_sha256(stats_dir / "norm_stats.json") != saved["normalization_sha256"]:
+            raise ValueError("Checkpoint-local normalization differs from the training manifest.")
     torch.manual_seed(seed)
     policy = policy_config.create_trained_policy(cfg, ckpt, norm_stats=stats, pytorch_device=device)
     metadata = {**policy.metadata, "checkpoint": str(ckpt.resolve()), "serve_seed": seed}
@@ -261,7 +315,8 @@ def main() -> None:
     parser.add_argument("--checkpoint-base-dir")
     parser.add_argument("--exp-name")
     parser.add_argument("--steps", type=int, default=10000)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=8, help="Global batch across all GPU ranks (8 / 4 = 2 each)")
+    parser.add_argument("--expected-world-size", type=int, help="Fail if torchrun starts a different number of ranks")
     parser.add_argument("--seed", type=int, default=0, help="Training seed")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--port", type=int, default=8003)
@@ -270,6 +325,11 @@ def main() -> None:
     parser.add_argument("--serve-seed", type=int, default=2000)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, force=True)
+    runtime.DistributedLaunch.from_environment(os.environ).validate(
+        args.command, args.batch_size, args.expected_world_size
+    )
+    # OpenPI uses JAX for tree operations; PyTorch owns the training GPUs.
+    os.environ.setdefault("JAX_PLATFORMS", "cpu")
     if args.data_root is not None:
         os.environ["HF_LEROBOT_HOME"] = str(args.data_root.expanduser().resolve())
     # Import after CLI parsing so --help works without OpenPI, and LeRobot
