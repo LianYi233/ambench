@@ -27,12 +27,13 @@ optional arguments:
 import argparse
 import contextlib
 import importlib
+import json
 from pathlib import Path
 
 from _record_cli import add_dataset_export_args, resolve_dataset_output_dir
-from isaaclab.app import AppLauncher
-
+from ambench.diversity_protocol import validate_plan
 from ambench.energy_logging import EnergyLog, add_battery_args, configure_battery
+from isaaclab.app import AppLauncher
 
 # Add argparse arguments before extending them with AppLauncher options.
 parser = argparse.ArgumentParser(description="Record demonstrations for Isaac Lab environments.")
@@ -65,6 +66,12 @@ parser.add_argument(
 )
 parser.add_argument("--video", action="store_true", default=False, help="Record video of the agent.")
 parser.add_argument(
+    "--lemon_diversity_plan",
+    type=Path,
+    default=None,
+    help="Opt in to a finite paired FA-Hexa collection plan; each case is attempted once.",
+)
+parser.add_argument(
     "--save_failed_episodes",
     action="store_true",
     default=False,
@@ -89,6 +96,21 @@ AppLauncher.add_app_launcher_args(parser)
 # Parse CLI arguments and enable cameras for dataset recording.
 args_cli = parser.parse_args()
 
+diversity_plan = None
+if args_cli.lemon_diversity_plan is not None:
+    diversity_plan = json.loads(args_cli.lemon_diversity_plan.read_text(encoding="utf-8"))
+    validate_plan(diversity_plan)
+    if args_cli.task != "LemonHarvesting-Am-FAHexa-Abs-PID-Direct-v0" or args_cli.num_envs != 1:
+        parser.error("--lemon_diversity_plan requires the FA-Hexa absolute-PID lemon task and --num_envs 1.")
+    if args_cli.inject_noise or args_cli.save_failed_episodes:
+        parser.error("Paired collection forbids action noise and mixing failed demonstrations into training data.")
+    if not args_cli.battery or not args_cli.video or args_cli.step_hz != diversity_plan["step_hz"]:
+        parser.error("Paired collection requires --battery --video --step_hz 120.")
+    if args_cli.num_demos != 0:
+        parser.error("Paired collection uses the finite plan; leave --num_demos at 0 (no success-based retries).")
+    if tuple(args_cli.state_keys) != ("ee_pos", "ee_quat", "gripper_width"):
+        parser.error("Paired collection retains --state_keys ee_pos ee_quat gripper_width for matched baselines.")
+
 args_cli.enable_cameras = True
 
 # Launch Isaac Sim through AppLauncher.
@@ -107,15 +129,14 @@ import gymnasium as gym
 import isaaclab.sim as sim_utils
 import isaaclab_tasks  # noqa: F401
 import torch
-from isaaclab.sensors import CameraCfg
-from isaaclab_tasks.utils.parse_cfg import parse_env_cfg
-
 from ambench.controllers.control_pipeline import ActionMode
 from ambench.controllers.pyroki_ik_ctrl import PyrokiIKController, ik_compute
 from ambench.policies.scripted.base import BasePolicy
 from ambench.recording import DatasetRecorder
 from ambench.recording.paths import write_env_cfg
 from ambench.utils.camera_utils import compute_camera_quat_from_lookat
+from isaaclab.sensors import CameraCfg
+from isaaclab_tasks.utils.parse_cfg import parse_env_cfg
 
 logger = logging.getLogger(__name__)
 
@@ -448,6 +469,8 @@ def main() -> None:
     # Ensure rendering happens during internal resets to prevent stale observations.
     if hasattr(env_cfg, "num_rerenders_on_reset"):
         env_cfg.num_rerenders_on_reset = 1
+    if diversity_plan is not None and hasattr(env_cfg, "rerender_on_reset"):
+        env_cfg.rerender_on_reset = True
     if "scene_camera" in args_cli.camera_names:
         env_cfg.scene_camera_cfg = make_scene_camera_cfg()
         print(f"[INFO]: Added scene_camera at {SCENE_CAMERA_POS} looking at {SCENE_CAMERA_LOOKAT}")
@@ -509,9 +532,16 @@ def main() -> None:
     # Run the recording loop.
     energy_log = EnergyLog(output_dir_path, model=env.battery.config_dict()) if args_cli.battery else None
     try:
-        total_recorded_demo_count = run_simulation_loop(
-            env, recorder, PolicyClass, rate_limiter, env.num_envs, energy_log
-        )
+        if diversity_plan is not None:
+            from ambench.recording.lemon_diversity import run_lemon_diversity_collection
+
+            total_recorded_demo_count = run_lemon_diversity_collection(
+                env, recorder, diversity_plan, output_dir_path, simulation_app, energy_log, rate_limiter
+            )
+        else:
+            total_recorded_demo_count = run_simulation_loop(
+                env, recorder, PolicyClass, rate_limiter, env.num_envs, energy_log
+            )
     finally:
         if energy_log is not None:
             energy_log.close()
