@@ -32,9 +32,14 @@ record = {
     "args": sys.argv[1:],
     "gpus": os.environ.get("CUDA_VISIBLE_DEVICES"),
     "jax": os.environ.get("JAX_PLATFORMS"),
+    "unbuffered": os.environ.get("PYTHONUNBUFFERED"),
+    "faulthandler": os.environ.get("PYTHONFAULTHANDLER"),
+    "device_order": os.environ.get("CUDA_DEVICE_ORDER"),
 }
 with open(os.environ["JOINT_TEST_LOG"], "a") as stream:
     stream.write(json.dumps(record) + "\\n")
+print("recorder stdout: " + " ".join(sys.argv[1:]), flush=True)
+print("recorder stderr: " + " ".join(sys.argv[1:]), file=sys.stderr, flush=True)
 raise SystemExit(7 if os.environ.get("JOINT_TEST_FAIL_SUBCOMMAND") in sys.argv[1:] else 0)
 """
     for name in ("python", "nvidia-smi", "ssh"):
@@ -141,3 +146,76 @@ def test_tunnel_rejects_invalid_destination_before_ssh(arguments, command_record
     result, records = invoke("open_joint_tunnel.sh", arguments, command_recorder)
     assert result.returncode == 2
     assert not records
+
+
+def test_two_gpu_retry_uses_devices_23_and_existing_norm(command_recorder, tmp_path):
+    result, records = invoke(
+        "train_joint_2gpu.sh",
+        ["--reuse-norm", "--log-root", str(tmp_path / "logs with spaces"), "--data-root", "/tmp/data with spaces"],
+        command_recorder,
+    )
+    assert result.returncode == 0, result.stderr
+    assert [record["command"] for record in records] == ["nvidia-smi", "python", "python"]
+    assert "--id=2,3" in records[0]["args"]
+    assert records[1]["args"][:2] == ["scripts/flight_aware/run.py", "check"]
+    training = records[2]["args"]
+    assert training[:2] == ["-m", "torch.distributed.run"]
+    assert "--nproc_per_node=2" in training
+    assert training[-2:] == ["--expected-world-size", "2"]
+    assert training[training.index("--tee") + 1] == "3"
+    assert Path(training[training.index("--log-dir") + 1]).name == "ranks"
+    for record in records[1:]:
+        args = record["args"]
+        assert args[args.index("--data-root") + 1] == "/tmp/data with spaces"
+        assert args[args.index("--batch-size") + 1] == "8"
+        assert args[args.index("--exp-name") + 1] == "joint116-2gpu-fullft-10000-seed0"
+        assert "--reuse-norm" not in args and "--log-root" not in args
+        assert record["gpus"] == "2,3"
+        assert record["device_order"] == "PCI_BUS_ID"
+        assert record["jax"] == "cpu"
+        assert record["unbuffered"] == "1"
+        assert record["faulthandler"] == "1"
+    log_path = Path(next(line.split("=", 1)[1] for line in result.stdout.splitlines() if line.startswith("LOG_FILE=")))
+    assert (tmp_path / "logs with spaces" / "latest_2gpu_log.txt").read_text().strip() == str(log_path)
+    logged = log_path.read_text()
+    assert "recorder stdout: scripts/flight_aware/run.py check" in logged
+    assert "recorder stderr: scripts/flight_aware/run.py check" in logged
+    assert "recorder stdout: -m torch.distributed.run" in logged
+    assert "recorder stderr: -m torch.distributed.run" in logged
+
+
+@pytest.mark.parametrize("resume,expected_calls", [(False, 4), (True, 3)])
+def test_two_gpu_norm_and_resume_keep_process_boundaries(command_recorder, tmp_path, resume, expected_calls):
+    args = ["--log-root", str(tmp_path / "logs")]
+    if resume:
+        args.append("--resume")
+    result, records = invoke("train_joint_2gpu.sh", args, command_recorder)
+    assert result.returncode == 0, result.stderr
+    assert len(records) == expected_calls
+    assert records[1]["args"][1] == ("check" if resume else "norm")
+
+
+@pytest.mark.parametrize("failed_command", ["norm", "check", "torch.distributed.run"])
+def test_two_gpu_failure_is_saved_and_exit_status_is_preserved(command_recorder, tmp_path, failed_command):
+    environment, _ = command_recorder
+    environment["JOINT_TEST_FAIL_SUBCOMMAND"] = failed_command
+    args = ["--log-root", str(tmp_path / "logs")]
+    if failed_command != "norm":
+        args.append("--reuse-norm")
+    result, records = invoke("train_joint_2gpu.sh", args, command_recorder)
+    assert result.returncode == 7
+    assert failed_command in records[-1]["args"]
+    if failed_command in ("norm", "check"):
+        assert not any("torch.distributed.run" in record["args"] for record in records)
+    log_path = Path(next(line.split("=", 1)[1] for line in result.stdout.splitlines() if line.startswith("LOG_FILE=")))
+    assert failed_command in log_path.read_text()
+    assert "recorder stderr:" in log_path.read_text()
+
+
+def test_two_gpu_help_and_invalid_log_argument_do_not_start_training(command_recorder):
+    result, records = invoke("train_joint_2gpu.sh", ["--log-root"], command_recorder)
+    assert result.returncode == 2 and not records
+    result, records = invoke("train_joint_2gpu.sh", ["--help"], command_recorder)
+    assert result.returncode == 0
+    assert len(records) == 1
+    assert records[0]["args"] == ["scripts/flight_aware/run.py", "train", "--help"]

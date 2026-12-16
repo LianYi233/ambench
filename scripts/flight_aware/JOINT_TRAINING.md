@@ -93,6 +93,45 @@ bash scripts/flight_aware/train_joint_4gpu.sh \
 
 归一化检查能够识别换了数据集元信息、来源清单或输入版本后沿用旧统计的情况。训练入口不会逐次重新计算所有 Parquet 和视频的内容哈希；传输后不要手工修改导出数据文件。
 
+### GPU 0、1 忙时：用 GPU 2、3 重试，并保存完整日志
+
+如果四卡入口已经通过 `norm` 和 `check`、随后在 `torchrun` 中失败，可以复用已生成的统计。更新当前分支后，在同一个 OpenPI 环境运行：
+
+```bash
+bash scripts/flight_aware/train_joint_2gpu.sh \
+  --reuse-norm \
+  --data-root /data/datasets/AMBench \
+  --assets-base-dir /data1/wyn/chkpt/AMBench/assets \
+  --checkpoint-base-dir /data1/wyn/chkpt/AMBench
+```
+
+这个入口设置 `CUDA_VISIBLE_DEVICES=2,3`，启动两个训练进程；进程内部设备编号为 `cuda:0`、`cuda:1`。全局 batch 仍为 8，因此每卡处理 4 个样本，训练仍为 10,000 步。单卡 batch 比四卡版本更大；是否有足够显存以这次实际日志为准。尚未生成对应输入版本的统计时，省略 `--reuse-norm`，脚本会先计算统计。
+
+双卡使用新的实验名 `joint116-2gpu-fullft-10000-seed0`。从原四卡失败运行切换过来时，直接启动新实验，不加 `--resume`；恢复检查会拒绝把含 `world_size=4` 的运行当作双卡原地续训。已导出的 116 条数据、归一化资产和原四卡日志可以继续保留。双卡最终模型位于：
+
+```text
+/data1/wyn/chkpt/AMBench/pi05_am_bench_lemon_ee_flight/joint116-2gpu-fullft-10000-seed0/10000/
+```
+
+每次启动会创建独立日志目录，打印 `LOG_DIR` 和 `LOG_FILE`。默认在仓库的 `logs/flight_aware/` 下；也可用 `--log-root` 指定其他目录。`launcher.log` 保存 GPU 检查、归一化/输入检查、训练输出及退出汇总；`ranks/` 下另外保存每个训练进程的 `stdout.log` 和 `stderr.log`。日志保存不改变失败退出码，预检查失败会停止训练。
+
+在同一个仓库中，查看最近一次双卡运行的日志：
+
+```bash
+TRAIN_LOG="$(cat logs/flight_aware/latest_2gpu_log.txt)"
+less "$TRAIN_LOG"
+```
+
+也可以定位错误附近的内容：
+
+```bash
+rg -n -i -C 12 'out of memory|cuda error|nccl|abort|fatal|traceback' "$TRAIN_LOG"
+```
+
+`ChildFailedError` 是子进程退出的汇总，`SIGABRT` 本身不能确认显存不足；需要查看更早的日志。开启 `PYTHONFAULTHANDLER=1` 有助于保留 Python 进程异常信息，但不保证每种底层错误都能生成完整 Python traceback。
+
+训练 8 维匹配对照时，也使用双卡入口并添加 `--variant ee`；如果该版本还没有统计，不加 `--reuse-norm`。之后启动双卡实验的模型服务时，原 `serve_joint.sh` 命令需要同时添加 `--exp-name joint116-2gpu-fullft-10000-seed0`，确保读取这次的新 checkpoint。
+
 ## 4. 使用同一 116 条训练 8 维匹配对照
 
 等上述四卡任务结束后，在 A100 的相同环境中运行：
