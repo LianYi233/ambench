@@ -4,7 +4,22 @@
 
 """Measured fruit delivery checks, independent of the simulator lifecycle."""
 
+from __future__ import annotations
+
 import torch
+
+
+def update_pickup_evidence(
+    previous: torch.Tensor,
+    grasped_and_detached: torch.Tensor,
+    pose_valid: torch.Tensor,
+    in_bin: torch.Tensor,
+    forces: torch.Tensor,
+    threshold: float,
+) -> torch.Tensor:
+    """Latch target-specific bilateral contact outside the bin after co-motion evidence."""
+    bilateral = torch.isfinite(forces).all(dim=-1) & (forces > threshold).all(dim=-1)
+    return previous | (pose_valid & ~in_bin & grasped_and_detached & bilateral)
 
 
 def update_lemon_delivery(
@@ -17,6 +32,7 @@ def update_lemon_delivery(
     pose_valid: torch.Tensor,
     *,
     required_steps: int,
+    pickup_verified: torch.Tensor | None = None,
     release_force_threshold_n: float,
     geometry_tolerance_m: float = 0.002,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -28,8 +44,9 @@ def update_lemon_delivery(
     released flag, and confirmed delivery flag. The fruit center must be inside
     the side walls and above the floor, and its upper bound below the rim. The
     lower bounding-box corners are not a floor test: they can lie below the
-    actual surface of a rotated rounded fruit. Gripper width and prior grasp
-    history deliberately do not enter this physical outcome check.
+    actual surface of a rotated rounded fruit. In-bin and release remain physical diagnostics.
+    When the caller provides pickup history, only subsequent samples count
+    toward task completion. No minimum release width is required.
     """
     center = (lemon_min_container + lemon_max_container) * 0.5
     in_bin = (
@@ -47,5 +64,7 @@ def update_lemon_delivery(
         & (contact_force_n <= release_force_threshold_n).all(dim=-1)
     )
     candidate = in_bin & released
+    if pickup_verified is not None:
+        candidate = candidate & pickup_verified
     steps = torch.where(candidate, previous_steps + 1, torch.zeros_like(previous_steps))
     return steps, in_bin, released, steps >= required_steps

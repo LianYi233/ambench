@@ -16,7 +16,7 @@ from isaaclab.sensors import ContactSensor, ContactSensorCfg
 from isaaclab.sim.utils import bind_physics_material
 from pxr import PhysxSchema, Usd, UsdPhysics, UsdShade
 
-from ambench.evaluation.lemon_delivery import update_lemon_delivery
+from ambench.evaluation.lemon_delivery import update_lemon_delivery, update_pickup_evidence
 from ambench.evaluation.object_geometry import rigid_body_geometry_bounds
 from ambench.evaluation.stable_grasp import update_stable_grasp
 from ambench.lemon_contact_model import resolve_lemon_contact_model
@@ -75,6 +75,7 @@ class LemonHarvesting(BaseEnv):
         self._lemon_grasped_and_detached = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self._lemon_anchor_pos_w = torch.zeros(self.num_envs, 3, device=self.device, dtype=torch.float32)
         self._gripper_anchor_pos_w = torch.zeros(self.num_envs, 3, device=self.device, dtype=torch.float32)
+        self._lemon_pickup_verified = torch.zeros_like(self._lemon_grasped_and_detached)
         self._lemon_delivery_steps = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
         # N observed samples span (N - 1) intervals, including the first valid sample.
         self._delivery_required_steps = math.ceil(self.cfg.delivery_confirm_s / self.dt) + 1
@@ -383,11 +384,16 @@ class LemonHarvesting(BaseEnv):
             self._delivery_goal_min,
             self._delivery_goal_max,
             pose_valid,
+            pickup_verified=self._lemon_pickup_verified,
             required_steps=self._delivery_required_steps,
             release_force_threshold_n=self.cfg.release_force_threshold_n,
             geometry_tolerance_m=self.cfg.delivery_geometry_tolerance_m,
         )
         grasped = self._update_lemon_grasped_and_detached()
+        # A pickup can only qualify later delivery samples, never the current sample.
+        self._lemon_pickup_verified = update_pickup_evidence(
+            self._lemon_pickup_verified, grasped, pose_valid, in_bin, contact_forces, self.cfg.release_force_threshold_n
+        )
         diagnostics = {
             "simulation_time_s": self.episode_length_buf * self.dt,
             "lemon_pos_w": lemon_pos,
@@ -404,7 +410,8 @@ class LemonHarvesting(BaseEnv):
             "pose_valid": pose_valid,
             "lemon_in_bin": in_bin,
             "lemon_released": released,
-            "delivery_candidate": in_bin & released,
+            "pickup_verified": self._lemon_pickup_verified,
+            "delivery_candidate": self._lemon_pickup_verified & in_bin & released,
             "delivery_confirm_elapsed_s": (self._lemon_delivery_steps - 1).clamp_min(0) * self.dt,
             "delivery_confirmed": confirmed,
             "gripper_contact_force_n": contact_forces,
@@ -573,6 +580,7 @@ class LemonHarvesting(BaseEnv):
         self._gripper_anchor_pos_w[env_ids] = 0.0
         self._lemon_stable_grasp_steps[env_ids] = 0
         self._lemon_stable_grasp_reference[env_ids] = 0.0
+        self._lemon_pickup_verified[env_ids] = False
         self._lemon_delivery_steps[env_ids] = 0
 
         # Restore kinematic limes from the wall-local buffer written by the reset event.

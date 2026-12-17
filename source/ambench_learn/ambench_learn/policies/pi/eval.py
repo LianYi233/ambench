@@ -470,11 +470,12 @@ def main() -> None:
     }
     if args.evaluation_protocol == "energy_budget":
         protocol_metadata.update({
-            "success": "lemon_inside_bin_and_released",
+            "success": "verified_pickup_then_lemon_inside_bin_and_released",
             "delivery_confirm_s": args.delivery_confirm_s,
             "release_force_threshold_n": args.release_force_threshold_n,
             "gripper_width_requirement": None,
-            "grasp_history_requirement": False,
+            "grasp_history_requirement": True,
+            "pickup_rule": "outside_bin_bilateral_after_co_motion_v2",
             "geometry": dict(env.cfg.delivery_geometry),
             "score": "remaining_fraction_of_initial_usable_energy_on_success_else_zero",
             "depletion_tie": "failure",

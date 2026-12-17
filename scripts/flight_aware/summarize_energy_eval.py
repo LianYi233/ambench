@@ -33,6 +33,7 @@ def summarize(output_dir: Path) -> tuple[str, bool]:
     protocol = metadata.get("Evaluation protocol", {})
     if protocol.get("name") != "energy_budget":
         raise ValueError("此目录不是新的 energy_budget 评测；不要混用旧协议结果。")
+    pickup_required = protocol.get("grasp_history_requirement") is True
     energy_path = output_dir / "energy_summary.json"
     energy = json.loads(energy_path.read_text(encoding="utf-8")) if energy_path.exists() else {}
     rows = payload["rollouts"]
@@ -64,6 +65,8 @@ def summarize(output_dir: Path) -> tuple[str, bool]:
                 for key in ("terminal", "task_success", "lemon_in_bin", "lemon_released", "delivery_confirmed")
             ):
                 issues.append(f"成功回合 {row['rollout_idx']} 缺少完整终止判据证据。")
+            if pickup_required and not evidence.get("pickup_verified"):
+                issues.append(f"回合 {row['rollout_idx']} 缺少盒外双指抓持及共同移动证据。")
             if battery.get("depleted") or evidence.get("battery_depleted"):
                 issues.append(f"回合 {row['rollout_idx']} 同时记录成功和电量耗尽。")
         elif row.get("termination_reason") == "battery_depleted" and not battery.get("depleted"):
@@ -72,7 +75,11 @@ def summarize(output_dir: Path) -> tuple[str, bool]:
         f"结果目录：{output_dir}",
         f"评测状态：{payload.get('status')}；启动器退出码：{exit_code if exit_code is not None else 'NA'}",
         f"模型：{metadata.get('Server metadata', {}).get('checkpoint', 'NA')}",
-        "协议：果实在盒内且与夹爪分离，连续确认后成功；否则持续至电量耗尽。",
+        (
+            "协议 v2  先确认共同移动和盒外双指抓持，再连续确认入盒与分离。"
+            if pickup_required
+            else "旧协议  只确认入盒与分离，未要求抓取证据。"
+        ),
         f"请求回合：{expected}；完成回合：{len(complete)}；中断回合：{len(rows) - len(complete)}",
         (
             f"整体成功率：{len(successful)}/{len(complete)}"
@@ -84,7 +91,7 @@ def summarize(output_dir: Path) -> tuple[str, bool]:
         f"每成功一次的总能耗成本：{format_number(energy.get('total_energy_per_success_j'))} J",
         f"结束原因：{dict(Counter(row.get('termination_reason', 'NA') for row in rows))}",
         "",
-        "ID | 成功 | 结束原因 | 仿真秒 | 能耗Wh | 剩余电量% | 评分/100 | 盒内 | 已分离 | 确认秒",
+        "ID | 成功 | 结束原因 | 仿真秒 | 能耗Wh | 剩余电量% | 评分/100 | 抓取证据 | 盒内 | 已分离 | 确认秒",
     ]
     for row in rows:
         battery = row.get("battery", {})
@@ -97,6 +104,7 @@ def summarize(output_dir: Path) -> tuple[str, bool]:
             format_number(battery.get("energy_used_wh")),
             format_number(battery.get("soc_percent")),
             format_number(battery.get("energy_score"), scale=100),
+            yes_no(evidence.get("pickup_verified")),
             yes_no(evidence.get("lemon_in_bin")),
             yes_no(evidence.get("lemon_released")),
             format_number(evidence.get("delivery_confirm_elapsed_s")),
