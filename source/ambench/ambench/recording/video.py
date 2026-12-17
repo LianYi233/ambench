@@ -78,7 +78,11 @@ class RecordVideo(gym.Wrapper):
 
     def reset(self, **kwargs):
         obs, info = super().reset(**kwargs)
+        self.start_recording_episode()
+        return obs, info
 
+    def start_recording_episode(self) -> None:
+        """Capture frame zero after a reset or an unrecorded initialization hold."""
         was_recording = self.recording
         self.recording = True
         for env_id, writer in enumerate(self._writers):
@@ -90,7 +94,6 @@ class RecordVideo(gym.Wrapper):
             writer.reset()
 
         self._capture_frame()
-        return obs, info
 
     def step(self, action):
         obs, reward, terminated, truncated, info = super().step(action)

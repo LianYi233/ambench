@@ -30,6 +30,7 @@ from ambench_learn.eval.common import (
     validate_video_camera_names,
     wrap_video,
 )
+from ambench_learn.eval.lemon_initialization import initialization_metadata, validated_reset
 from ambench_learn.eval.protocol import (
     TaskDiagnosticsLog,
     add_energy_protocol_args,
@@ -190,7 +191,15 @@ def _run_rollout_batch(
     num_envs = env.unwrapped.num_envs
     env_indices = list(range(num_envs))
     tracked_env_indices = list(range(batch.size))
-    if batch.seed is None:
+    if args.evaluation_protocol == "energy_budget":
+        if task_diagnostics_log is None:
+            raise RuntimeError("Energy rollouts require an initialization log destination.")
+        raw_obs = validated_reset(
+            env.unwrapped, simulation_app, action_semantics, batch, task_diagnostics_log.path.parent
+        )
+        if isinstance(env, RecordVideo):
+            env.start_recording_episode()
+    elif batch.seed is None:
         raw_obs, _ = env.reset()
     else:
         raw_obs, _ = env.reset(seed=batch.seed)
@@ -475,6 +484,7 @@ def main() -> None:
             "release_force_threshold_n": args.release_force_threshold_n,
             "gripper_width_requirement": None,
             "grasp_history_requirement": True,
+            "initialization_check": initialization_metadata(),
             "pickup_rule": "outside_bin_bilateral_after_co_motion_v2",
             "geometry": dict(env.cfg.delivery_geometry),
             "score": "remaining_fraction_of_initial_usable_energy_on_success_else_zero",

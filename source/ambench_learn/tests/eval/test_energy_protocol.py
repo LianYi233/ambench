@@ -228,6 +228,8 @@ def load_rollout_runner():
         "torch": torch,
         "np": np,
         "RecordVideo": type("NoVideoWrapper", (), {}),
+        # This fixture begins at the policy boundary. Initialization has its own simulator-free tests.
+        "validated_reset": lambda env, app, semantics, batch, path: env.reset(seed=batch.seed)[0],
         "SuccessCriteriaTracker": SuccessCriteriaTracker,
         "simulation_app": SimpleNamespace(is_running=lambda: True, is_exiting=lambda: False),
         "build_openpi_example": lambda *args, **kwargs: {},

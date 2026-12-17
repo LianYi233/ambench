@@ -540,6 +540,24 @@ class LemonHarvesting(BaseEnv):
         """Use sparse task completion only."""
         return torch.zeros((self.num_envs,), device=self.device)
 
+    def begin_validated_rollout(self) -> None:
+        """Start accounting in the held scene without respawning or moving any asset."""
+        if self.battery is None or self.cfg.evaluation_protocol != "energy_budget":
+            raise RuntimeError("A validated rollout requires the energy-budget protocol.")
+        self._reset_lemon_history(self.robot._ALL_INDICES, self.lemon_object.data.root_pos_w)
+        self.episode_length_buf.zero_()
+        self.battery.reset()
+
+    def _reset_lemon_history(self, env_ids: torch.Tensor, lemon_pos: torch.Tensor) -> None:
+        self._lemon_grasp_anchor_active[env_ids] = False
+        self._lemon_grasped_and_detached[env_ids] = False
+        self._lemon_anchor_pos_w[env_ids] = lemon_pos
+        self._gripper_anchor_pos_w[env_ids] = 0.0
+        self._lemon_stable_grasp_steps[env_ids] = 0
+        self._lemon_stable_grasp_reference[env_ids] = 0.0
+        self._lemon_pickup_verified[env_ids] = False
+        self._lemon_delivery_steps[env_ids] = 0
+
     def _reset_idx(self, env_ids: Sequence[int] | torch.Tensor | None):
         """Reset task assets while preserving event-randomized wall attachments."""
         super()._reset_idx(env_ids)
@@ -574,14 +592,7 @@ class LemonHarvesting(BaseEnv):
         lemon_pose = torch.cat([wall_pos - math_utils.quat_apply(wall_quat, lemon_wall_local_pos), wall_quat], dim=-1)
         self.lemon_object.write_root_pose_to_sim(lemon_pose, env_ids)
         self.lemon_object.write_root_velocity_to_sim(zero_velocity, env_ids)
-        self._lemon_grasp_anchor_active[env_ids] = False
-        self._lemon_grasped_and_detached[env_ids] = False
-        self._lemon_anchor_pos_w[env_ids] = lemon_pose[:, :3]
-        self._gripper_anchor_pos_w[env_ids] = 0.0
-        self._lemon_stable_grasp_steps[env_ids] = 0
-        self._lemon_stable_grasp_reference[env_ids] = 0.0
-        self._lemon_pickup_verified[env_ids] = False
-        self._lemon_delivery_steps[env_ids] = 0
+        self._reset_lemon_history(env_ids, lemon_pose[:, :3])
 
         # Restore kinematic limes from the wall-local buffer written by the reset event.
         lime_wall_local_pos = self._lime_wall_local_pos[env_ids]

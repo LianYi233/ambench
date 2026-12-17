@@ -26,6 +26,47 @@ def yes_no(value: Any) -> str:
     return "NA" if value is None else ("是" if value else "否")
 
 
+def check_initializations(output_dir: Path, metadata: dict, rows: list, issues: list[str]) -> str:
+    """Require one admitted reset per rollout, including any same-seed retries."""
+    config = metadata["Evaluation protocol"]["initialization_check"]
+    history: dict[int, list] = {}
+    try:
+        with (output_dir / "initialization.jsonl").open(encoding="utf-8") as stream:
+            for line in stream:
+                item = json.loads(line)
+                history.setdefault(item["rollout_idx"], []).append(item)
+        if set(history) != {row["rollout_idx"] for row in rows}:
+            issues.append("初始环境记录与正式回合编号不一致。")
+        admitted = rejected = 0
+        for idx, attempts in history.items():
+            start = idx - idx % metadata["Num envs"]
+            seed = metadata.get("Seed")
+            expected_seed = attempts[0]["seed"] if seed is None else seed + start
+            if len(attempts) > config["max_attempts"]:
+                issues.append(f"回合 {idx} 的初始环境检查超出次数限制。")
+            for number, record in enumerate(attempts, 1):
+                if record["attempt"] != number or record["seed"] != expected_seed:
+                    issues.append(f"回合 {idx} 的重试序号或环境种子不一致。")
+                is_last = number == len(attempts)
+                if type(record["accepted"]) is not bool or record["accepted"] != is_last:
+                    issues.append(f"回合 {idx} 应仅接受最后一次初始环境检查。")
+                if record["accepted"]:
+                    admitted += 1
+                    duration = record["duration_s"]
+                    if (
+                        record["passed"] is not True
+                        or not math.isfinite(duration)
+                        or duration + 1e-7 < config["duration_s"]
+                    ):
+                        issues.append(f"回合 {idx} 未完整通过初始环境检查。")
+                else:
+                    rejected += 1
+    except (OSError, ValueError, TypeError, KeyError, ZeroDivisionError) as error:
+        issues.append(f"无法核验初始环境记录 {error}")
+        return "初始环境检查记录缺失或损坏。"
+    return f"初始环境检查通过 {admitted} 个回合，另有 {rejected} 次未采用的初始化。预检能耗单独记录。"
+
+
 def summarize(output_dir: Path) -> tuple[str, bool]:
     """Read saved summaries, check agreement, and return text plus completeness."""
     payload = json.loads((output_dir / "eval_summary.json").read_text(encoding="utf-8"))
@@ -93,6 +134,8 @@ def summarize(output_dir: Path) -> tuple[str, bool]:
         "",
         "ID | 成功 | 结束原因 | 仿真秒 | 能耗Wh | 剩余电量% | 评分/100 | 抓取证据 | 盒内 | 已分离 | 确认秒",
     ]
+    if "initialization_check" in protocol:
+        lines.insert(4, check_initializations(output_dir, metadata, rows, issues))
     for row in rows:
         battery = row.get("battery", {})
         evidence = row.get("terminal_task_diagnostics") or row.get("last_task_diagnostics") or {}
@@ -119,7 +162,7 @@ def summarize(output_dir: Path) -> tuple[str, bool]:
         lines.append("[未通过完整性检查]")
         lines.extend("- " + issue for issue in issues)
     else:
-        lines.append("[完整性检查通过] 仍需对照预检视频确认盒内/分离判据符合预期。")
+        lines.append("[完整性检查通过] 仍需对照正式回合视频确认抓持、入盒和分离判据。")
     return "\n".join(lines) + "\n", not issues
 
 
