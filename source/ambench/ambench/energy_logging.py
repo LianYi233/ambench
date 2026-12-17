@@ -112,7 +112,13 @@ class EnergyLog:
         if abs(current["elapsed_s"]) > 1e-6 or abs(current["energy_used_j"]) > 1e-6:
             raise ValueError("Energy trials must start at the reset boundary.")
         self._seen.add(trial_id)
-        self.active[trial_id] = {"env_index": env_index, "step": 0, "last": current, "peak_power_w": 0.0}
+        self.active[trial_id] = {
+            "env_index": env_index,
+            "step": 0,
+            "last": current,
+            "peak_power_w": 0.0,
+            "initial_energy_wh": current["remaining_wh"],
+        }
         self._write(trial_id)
 
     def _write(self, trial_id: int) -> None:
@@ -150,6 +156,17 @@ class EnergyLog:
         current["soc_percent"] = 100.0 * current["soc"]
         current["mean_power_w"] = current["energy_used_j"] / current["elapsed_s"] if current["elapsed_s"] else 0.0
         current["peak_sampled_power_w"] = trial["peak_power_w"]
+        current["initial_energy_wh"] = trial["initial_energy_wh"]
+        remaining_fraction = (
+            min(1.0, max(0.0, current["remaining_wh"] / trial["initial_energy_wh"]))
+            if trial["initial_energy_wh"] > 0.0
+            else None
+        )
+        current["remaining_energy_fraction"] = remaining_fraction
+        # Failures retain their real terminal SOC while receiving zero score.
+        # Incomplete trials are excluded from the completed-trial aggregate.
+        current["energy_score"] = remaining_fraction if success and remaining_fraction is not None else 0.0
+        current["first_success_time_s"] = current["elapsed_s"] if success else None
         record = {
             "trial_id": trial_id,
             "env_index": trial["env_index"],
@@ -158,6 +175,7 @@ class EnergyLog:
             "completed": bool(completed),
             "termination_reason": termination_reason,
             "saved_episode_index": saved_episode_index,
+            "energy_score": current["energy_score"],
             "battery": current,
         }
         self.records.append(record)
@@ -180,6 +198,11 @@ class EnergyLog:
             return sum(record["battery"]["energy_used_j"] for record in records) / len(records) if records else None
 
         total_energy = sum(record["battery"]["energy_used_j"] for record in complete)
+        success_fractions = [
+            record["battery"]["remaining_energy_fraction"]
+            for record in successful
+            if record["battery"]["remaining_energy_fraction"] is not None
+        ]
         summary = {
             "model": self.model,
             "completed_trials": len(complete),
@@ -187,6 +210,17 @@ class EnergyLog:
             "failed_trials": len(failed),
             "incomplete_trials": len(self.records) - len(complete),
             "success_rate": len(successful) / len(complete) if complete else None,
+            "mean_energy_score": (
+                sum(record["energy_score"] for record in complete) / len(complete) if complete else None
+            ),
+            "mean_success_remaining_energy_fraction": (
+                sum(success_fractions) / len(success_fractions) if success_fractions else None
+            ),
+            "mean_first_success_time_s": (
+                sum(record["battery"]["first_success_time_s"] for record in successful) / len(successful)
+                if successful
+                else None
+            ),
             "mean_energy_all_completed_j": mean_energy(complete),
             "mean_energy_successful_j": mean_energy(successful),
             "mean_energy_failed_j": mean_energy(failed),
@@ -196,7 +230,9 @@ class EnergyLog:
             "depleted_completed_trials": sum(record["battery"]["depleted"] for record in complete),
             "interpretation": (
                 "Simulated energy surrogate; simulated time excludes policy-server waiting latency. "
-                "total_energy_per_success_j includes energy of unsuccessful completed attempts."
+                "total_energy_per_success_j includes energy of unsuccessful completed attempts. "
+                "energy_score is remaining initial usable energy at success, otherwise zero; "
+                "incomplete trials are excluded and reported separately."
             ),
         }
         (self.output_dir / "energy_summary.json").write_text(

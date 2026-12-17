@@ -168,6 +168,15 @@ class LemonHarvestingEnvDefaultCfg(BaseEnvCfg):
     grasp_direction_cosine_threshold: float = 0.75
     gripper_closed_threshold: float = 0.05
     gripper_open_threshold: float = 0.0898
+    # Legacy keeps the published width-based outcome. The measured protocol
+    # confirms the fruit position and filtered finger release simultaneously.
+    lemon_success_mode: str = "legacy"
+    delivery_confirm_s: float = 0.3
+    release_force_threshold_n: float = 0.05
+    delivery_wall_margin_m: float = 0.005
+    delivery_geometry_tolerance_m: float = 0.002
+    # Populated from loaded USD geometry when measured delivery is enabled.
+    delivery_geometry: dict = {}
 
     def __post_init__(self):
         super().__post_init__()

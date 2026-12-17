@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import itertools
 import os
 import socket
 from urllib.parse import urlparse
@@ -29,12 +30,20 @@ from ambench_learn.eval.common import (
     validate_video_camera_names,
     wrap_video,
 )
+from ambench_learn.eval.protocol import (
+    TaskDiagnosticsLog,
+    add_energy_protocol_args,
+    classify_step_outcome,
+    mark_unfinished_rollouts,
+    validate_energy_protocol_args,
+)
 from ambench_learn.eval.run import EvalRun
 
 # add argparse arguments
 parser = argparse.ArgumentParser(description="Evaluate OpenPI policies zero-shot on Isaac Lab environments.")
 add_common_eval_args(parser)
 add_battery_args(parser)
+add_energy_protocol_args(parser)
 parser.add_argument(
     "--ee-only",
     action="store_true",
@@ -47,7 +56,9 @@ parser.add_argument(
     help="Send the two measured lemon contact-force magnitudes to a force-aware policy.",
 )
 parser.add_argument(
-    "--flight-aware", action="store_true", help="Append measured UAV pose and velocities to the policy state."
+    "--flight-aware",
+    action="store_true",
+    help="Append measured UAV pose and velocities to the policy state.",
 )
 parser.add_argument(
     "--expected-checkpoint",
@@ -56,8 +67,18 @@ parser.add_argument(
     help="Fail before environment creation if the connected policy advertises a different checkpoint path.",
 )
 parser.add_argument("--prompt", type=str, default=None, help="Language instruction prompt (required).")
-parser.add_argument("--host", type=str, default="localhost", help="Host running the remote OpenPI policy server.")
-parser.add_argument("--port", type=int, default=8000, help="Port used by the remote OpenPI policy server.")
+parser.add_argument(
+    "--host",
+    type=str,
+    default="localhost",
+    help="Host running the remote OpenPI policy server.",
+)
+parser.add_argument(
+    "--port",
+    type=int,
+    default=8000,
+    help="Port used by the remote OpenPI policy server.",
+)
 parser.add_argument(
     "--n-action-steps",
     type=int,
@@ -82,6 +103,12 @@ parser.add_argument(
     default=10.0,
     help="Maximum time to wait for the policy server TCP connection before starting Isaac Sim.",
 )
+parser.add_argument(
+    "--tracking-stride",
+    type=int,
+    default=1,
+    help="Record controller tracking every N simulator steps; criteria and battery accounting still run every step.",
+)
 
 # append AppLauncher cli args
 AppLauncher.add_app_launcher_args(parser)
@@ -89,6 +116,7 @@ AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 try:
     validate_common_eval_args(args_cli)
+    validate_energy_protocol_args(args_cli, os.environ)
 except ValueError as error:
     parser.error(str(error))
 if not args_cli.prompt:
@@ -101,6 +129,8 @@ if args_cli.policy_target_hz is not None and args_cli.policy_target_hz < 1:
     parser.error(f"--policy-target-hz must be >= 1, got {args_cli.policy_target_hz}")
 if args_cli.connect_timeout_s <= 0:
     parser.error(f"--connect-timeout-s must be > 0, got {args_cli.connect_timeout_s}")
+if args_cli.tracking_stride < 1:
+    parser.error("--tracking-stride must be at least 1.")
 
 # Fail before launching Isaac Sim when the configured policy server cannot be reached.
 parsed_host = urlparse(args_cli.host if "://" in args_cli.host else f"//{args_cli.host}")
@@ -153,8 +183,9 @@ def _run_rollout_batch(
     eval_run: EvalRun,
     batch: EvalBatch,
     action_semantics: str,
-    max_timesteps: int,
+    max_timesteps: int | None,
     energy_log: EnergyLog | None = None,
+    task_diagnostics_log: TaskDiagnosticsLog | None = None,
 ) -> bool:
     num_envs = env.unwrapped.num_envs
     env_indices = list(range(num_envs))
@@ -171,136 +202,183 @@ def _run_rollout_batch(
     success = [False for _ in env_indices]
     done = [env_index not in tracked_env_indices for env_index in env_indices]
     executed_steps = [0 for _ in env_indices]
-    termination_reasons = ["not_evaluated" if done[env_index] else "timeout" for env_index in env_indices]
+    termination_reasons = [
+        ("not_evaluated" if done[env_index] else ("running" if max_timesteps is None else "timeout"))
+        for env_index in env_indices
+    ]
     success_criteria = [SuccessCriteriaTracker(env_index=env_index) for env_index in env_indices]
     latest_tracking: list[dict[str, Any] | None] = [None for _ in env_indices]
+    latest_diagnostics: list[dict[str, Any] | None] = [None for _ in env_indices]
     for env_index in tracked_env_indices:
         eval_run.start_rollout(rollout_idx=batch.start + env_index, batch_env_index=env_index)
         if energy_log is not None:
             energy_log.start(batch.start + env_index, env_index, env.unwrapped.battery.snapshot())
 
     stop_evaluation = False
-    for step in range(max_timesteps):
-        if not simulation_app.is_running() or simulation_app.is_exiting():
-            stop_evaluation = True
+    steps = itertools.count() if max_timesteps is None else range(max_timesteps)
+    rollout_error: Exception | KeyboardInterrupt | None = None
+    try:
+        for step in steps:
+            if not simulation_app.is_running() or simulation_app.is_exiting():
+                stop_evaluation = True
+                mark_unfinished_rollouts(termination_reasons, done, "app_stopped")
+                break
+            if all(done):
+                break
+
+            # Refill per-environment plans as needed and assemble the next action batch.
+            action_rows = []
+            for env_index in env_indices:
+                if done[env_index]:
+                    action_row = default_action_for_env(
+                        env,
+                        action_semantics=action_semantics,
+                        env_index=env_index,
+                    )
+                else:
+                    if not action_plans[env_index]:
+                        example = build_openpi_example(
+                            raw_obs,
+                            env,
+                            env_index=env_index,
+                            action_semantics=action_semantics,
+                            prompt=args.prompt,
+                            force_aware=args.force_aware,
+                            flight_aware=args.flight_aware,
+                        )
+                        if args.ee_only:
+                            example.pop("am_bench/base_image", None)
+                        output = client.infer(example)
+                        actions = np.asarray(output["actions"], dtype=np.float32).copy()
+                        action_plans[env_index] = expand_policy_actions(
+                            actions,
+                            env,
+                            action_semantics=action_semantics,
+                            n_action_steps=int(args.n_action_steps),
+                            action_execution_stride=int(args.action_execution_stride),
+                            env_index=env_index,
+                        )
+                    action_row = action_plans[env_index].popleft()
+                action_rows.append(action_row.reshape(env.action_space.shape[-1]))
+            actions_env = torch.stack(action_rows, dim=0).to(device=env.unwrapped.device, dtype=torch.float32)
+
+            # Invalid policy output must not poison the physical state or energy of
+            # the other vector environments. This trial ends at its last valid step.
+            invalid_actions = ~torch.isfinite(actions_env).flatten(start_dim=1).all(dim=1)
             for env_index in tracked_env_indices:
-                if not done[env_index]:
-                    termination_reasons[env_index] = "app_stopped"
-            break
-        if all(done):
-            break
-
-        # Refill per-environment plans as needed and assemble the next action batch.
-        action_rows = []
-        for env_index in env_indices:
-            if done[env_index]:
-                action_row = default_action_for_env(
-                    env,
-                    action_semantics=action_semantics,
-                    env_index=env_index,
-                )
-            else:
-                if not action_plans[env_index]:
-                    example = build_openpi_example(
-                        raw_obs,
-                        env,
-                        env_index=env_index,
-                        action_semantics=action_semantics,
-                        prompt=args.prompt,
-                        force_aware=args.force_aware,
-                        flight_aware=args.flight_aware,
-                    )
-                    if args.ee_only:
-                        example.pop("am_bench/base_image", None)
-                    output = client.infer(example)
-                    actions = np.asarray(output["actions"], dtype=np.float32).copy()
-                    action_plans[env_index] = expand_policy_actions(
-                        actions,
+                if not done[env_index] and bool(invalid_actions[env_index].item()):
+                    done[env_index] = True
+                    termination_reasons[env_index] = "nonfinite_action"
+                    actions_env[env_index] = default_action_for_env(
                         env,
                         action_semantics=action_semantics,
-                        n_action_steps=int(args.n_action_steps),
-                        action_execution_stride=int(args.action_execution_stride),
                         env_index=env_index,
-                    )
-                action_row = action_plans[env_index].popleft()
-            action_rows.append(action_row.reshape(env.action_space.shape[-1]))
-        actions_env = torch.stack(action_rows, dim=0).to(device=env.unwrapped.device, dtype=torch.float32)
+                    ).reshape(env.action_space.shape[-1])
+            if all(done):
+                break
 
-        # Invalid policy output must not poison the physical state or energy of
-        # the other vector environments. This trial ends at its last valid step.
-        invalid_actions = ~torch.isfinite(actions_env).flatten(start_dim=1).all(dim=1)
-        for env_index in tracked_env_indices:
-            if not done[env_index] and bool(invalid_actions[env_index].item()):
-                done[env_index] = True
-                termination_reasons[env_index] = "nonfinite_action"
-                actions_env[env_index] = default_action_for_env(
-                    env,
-                    action_semantics=action_semantics,
-                    env_index=env_index,
-                ).reshape(env.action_space.shape[-1])
-        if all(done):
-            break
+            raw_obs, reward, terminated, truncated, info = env.step(actions_env)
+            stepped_env_indices = [env_index for env_index in tracked_env_indices if not done[env_index]]
+            if energy_log is not None:
+                for env_index in stepped_env_indices:
+                    # info is captured before Isaac Lab's internal terminal reset.
+                    energy_log.sample(batch.start + env_index, info["battery"])
 
-        raw_obs, reward, terminated, truncated, info = env.step(actions_env)
-        stepped_env_indices = [env_index for env_index in tracked_env_indices if not done[env_index]]
-        if energy_log is not None:
-            for env_index in stepped_env_indices:
-                # info is captured before Isaac Lab's internal terminal reset.
-                energy_log.sample(batch.start + env_index, info["battery"])
+            # Update per-environment tracking and completion state.
+            for env_index in tracked_env_indices:
+                if done[env_index]:
+                    continue
 
-        # Update per-environment tracking and completion state.
-        for env_index in tracked_env_indices:
-            if done[env_index]:
-                continue
-
-            executed_steps[env_index] += 1
-            success_criteria[env_index].update(info)
-            episode_done = bool(terminated[env_index].item()) or bool(truncated[env_index].item())
-            if eval_run.tracking_enabled and not episode_done:
-                latest_tracking[env_index] = eval_run.record_timestep(
-                    env=env,
-                    raw_obs=raw_obs,
-                    rollout_idx=batch.start + env_index,
-                    timestep=executed_steps[env_index],
-                    env_index=env_index,
-                    batch_env_index=env_index,
+                executed_steps[env_index] += 1
+                success_criteria[env_index].update(info)
+                episode_done = bool(terminated[env_index].item()) or bool(truncated[env_index].item())
+                task_success = bool(info["task_success"][env_index].item()) if "task_success" in info else None
+                battery_depleted = (
+                    bool(info["battery_depleted"][env_index].item()) if "battery_depleted" in info else None
                 )
+                if task_diagnostics_log is not None:
+                    latest_diagnostics[env_index] = task_diagnostics_log.sample(
+                        rollout_idx=batch.start + env_index,
+                        env_index=env_index,
+                        timestep=executed_steps[env_index],
+                        time_s=float(info["battery"]["elapsed_s"][env_index].item()),
+                        snapshot=info["task_diagnostics"],
+                        terminal=episode_done,
+                        task_success=bool(task_success),
+                        battery_depleted=bool(battery_depleted),
+                    )
+                if (
+                    eval_run.tracking_enabled
+                    and not episode_done
+                    and (executed_steps[env_index] == 1 or executed_steps[env_index] % args.tracking_stride == 0)
+                ):
+                    latest_tracking[env_index] = eval_run.record_timestep(
+                        env=env,
+                        raw_obs=raw_obs,
+                        rollout_idx=batch.start + env_index,
+                        timestep=executed_steps[env_index],
+                        env_index=env_index,
+                        batch_env_index=env_index,
+                    )
 
-            if bool(terminated[env_index].item()):
-                success[env_index] = True
-                done[env_index] = True
-                termination_reasons[env_index] = "success"
-            elif bool(truncated[env_index].item()):
-                done[env_index] = True
-                termination_reasons[env_index] = "timeout"
+                step_success, step_done, reason = classify_step_outcome(
+                    terminated=bool(terminated[env_index].item()),
+                    truncated=bool(truncated[env_index].item()),
+                    task_success=task_success,
+                    battery_depleted=battery_depleted,
+                    energy_budget=args.evaluation_protocol == "energy_budget",
+                )
+                if step_done:
+                    success[env_index] = step_success
+                    done[env_index] = True
+                    termination_reasons[env_index] = reason
 
-        representative_env = next(
-            (env_index for env_index in tracked_env_indices if latest_tracking[env_index] is not None),
-            tracked_env_indices[0],
-        )
-        mean_reward = sum(float(reward[env_index].item()) for env_index in stepped_env_indices) / len(
-            stepped_env_indices
-        )
-        eval_run.print_progress(
-            rollout_batch=batch.label(),
-            step=step + 1,
-            active=(sum(not done[index] for index in tracked_env_indices), batch.size),
-            reward=mean_reward,
-            tracking_record=latest_tracking[representative_env],
-            tracking_env_index=representative_env,
-            progress_every=args.progress_every,
-        )
+            representative_env = next(
+                (env_index for env_index in tracked_env_indices if latest_tracking[env_index] is not None),
+                tracked_env_indices[0],
+            )
+            mean_reward = sum(float(reward[env_index].item()) for env_index in stepped_env_indices) / len(
+                stepped_env_indices
+            )
+            eval_run.print_progress(
+                rollout_batch=batch.label(),
+                step=step + 1,
+                active=(
+                    sum(not done[index] for index in tracked_env_indices),
+                    batch.size,
+                ),
+                reward=mean_reward,
+                tracking_record=latest_tracking[representative_env],
+                tracking_env_index=representative_env,
+                progress_every=args.progress_every,
+            )
+
+    except (Exception, KeyboardInterrupt) as error:
+        rollout_error = error
+        reason = "interrupted" if isinstance(error, KeyboardInterrupt) else "evaluation_error"
+        mark_unfinished_rollouts(termination_reasons, done, reason)
 
     # Finalize every rollout represented by this vectorized batch.
     for env_index in tracked_env_indices:
         rollout_idx = batch.start + env_index
         extra = success_criteria[env_index].to_record()
+        extra["completed"] = termination_reasons[env_index] not in (
+            "app_stopped",
+            "interrupted",
+            "evaluation_error",
+            "running",
+        )
+        if task_diagnostics_log is not None:
+            extra["task_diagnostics_log"] = str(task_diagnostics_log.path)
+            extra["last_task_diagnostics"] = latest_diagnostics[env_index]
+            last = latest_diagnostics[env_index]
+            extra["terminal_task_diagnostics"] = last if last is not None and last["terminal"] else None
         if energy_log is not None:
             extra["battery"] = energy_log.finish(
                 rollout_idx,
                 success=success[env_index],
                 termination_reason=termination_reasons[env_index],
-                completed=termination_reasons[env_index] != "app_stopped",
+                completed=extra["completed"],
             )
         rollout_record = eval_run.finish_rollout(
             rollout_idx,
@@ -325,6 +403,8 @@ def _run_rollout_batch(
                 f"  Energy: {battery['energy_used_j']:.1f} J; battery: {battery['remaining_wh']:.3f} Wh"
                 f" ({battery['soc_percent']:.2f}%)"
             )
+    if rollout_error is not None:
+        raise rollout_error
     return stop_evaluation
 
 
@@ -353,6 +433,11 @@ def main() -> None:
         scene_camera_cfg=scene_camera_cfg,
     )
     configure_battery(env_cfg, args)
+    env_cfg.evaluation_protocol = args.evaluation_protocol
+    if args.evaluation_protocol == "energy_budget":
+        env_cfg.lemon_success_mode = "released_in_bin"
+        env_cfg.delivery_confirm_s = args.delivery_confirm_s
+        env_cfg.release_force_threshold_n = args.release_force_threshold_n
     env = gym.make(args.task, cfg=env_cfg).unwrapped
     env_fps = round(1.0 / float(env.unwrapped.dt))
     args.action_execution_stride = 1
@@ -371,6 +456,29 @@ def main() -> None:
         }.items()
         if value is not None
     }
+    battery_model = env.battery.config_dict() if env.battery is not None else None
+    if battery_model is not None and args.evaluation_protocol == "energy_budget":
+        battery_model.update({
+            "evaluation_protocol": "energy_budget",
+            "episode_termination": "first_confirmed_success_or_depletion",
+            "success_at_depletion": "failure",
+            "depletion_behavior": "environment_terminates_on_depletion",
+        })
+    protocol_metadata = {
+        "name": args.evaluation_protocol,
+        "episode_time_limit_s": None if args.evaluation_protocol == "energy_budget" else env.cfg.episode_length_s,
+    }
+    if args.evaluation_protocol == "energy_budget":
+        protocol_metadata.update({
+            "success": "lemon_inside_bin_and_released",
+            "delivery_confirm_s": args.delivery_confirm_s,
+            "release_force_threshold_n": args.release_force_threshold_n,
+            "gripper_width_requirement": None,
+            "grasp_history_requirement": False,
+            "geometry": dict(env.cfg.delivery_geometry),
+            "score": "remaining_fraction_of_initial_usable_energy_on_success_else_zero",
+            "depletion_tie": "failure",
+        })
     eval_run = EvalRun(
         output_dir=run_dir,
         policy="PI",
@@ -385,7 +493,13 @@ def main() -> None:
             "Prompt": args.prompt,
             "Force-aware": args.force_aware,
             "Flight-aware": args.flight_aware,
-            "Battery model": env.battery.config_dict() if env.battery is not None else None,
+            "Battery model": battery_model,
+            "Evaluation protocol": protocol_metadata,
+            "Tracking sampling": {
+                "stride": args.tracking_stride,
+                "rate_hz": env_fps / args.tracking_stride,
+                "criteria_and_battery_rate_hz": env_fps,
+            },
             "Server metadata": server_metadata,
             "Eval overrides": eval_overrides or None,
         },
@@ -398,12 +512,26 @@ def main() -> None:
         camera_names=video_camera_names,
         name_prefix="pi-eval",
         record_video_cls=RecordVideo,
+        streaming=args.evaluation_protocol == "energy_budget",
     )
-    max_timesteps = env.unwrapped.max_episode_length
-    energy_log = EnergyLog(run_dir, model=env.unwrapped.battery.config_dict()) if args.battery else None
+    max_timesteps = None if args.evaluation_protocol == "energy_budget" else env.unwrapped.max_episode_length
+    energy_log = EnergyLog(run_dir, model=battery_model) if args.battery else None
+    task_diagnostics_log = (
+        TaskDiagnosticsLog(run_dir / "task_diagnostics.jsonl") if args.evaluation_protocol == "energy_budget" else None
+    )
 
     def run_batch(batch: EvalBatch) -> bool:
-        return _run_rollout_batch(args, client, env, eval_run, batch, action_semantics, max_timesteps, energy_log)
+        return _run_rollout_batch(
+            args,
+            client,
+            env,
+            eval_run,
+            batch,
+            action_semantics,
+            max_timesteps,
+            energy_log,
+            task_diagnostics_log,
+        )
 
     try:
         run_evaluation_batches(
@@ -419,6 +547,8 @@ def main() -> None:
     finally:
         if energy_log is not None:
             energy_log.close()
+        if task_diagnostics_log is not None:
+            task_diagnostics_log.close()
 
 
 if __name__ == "__main__":

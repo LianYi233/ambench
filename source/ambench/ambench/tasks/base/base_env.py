@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from dataclasses import replace
 
 import isaaclab.sim as sim_utils
 import torch
@@ -33,6 +34,18 @@ class BaseEnv(DirectRLEnv):
     cfg: BaseEnvCfg
 
     def __init__(self, cfg: BaseEnvCfg, render_mode: str | None = None, **kwargs):
+        if cfg.evaluation_protocol not in ("legacy", "energy_budget"):
+            raise ValueError("evaluation_protocol must be 'legacy' or 'energy_budget'.")
+        if cfg.evaluation_protocol == "energy_budget":
+            if not cfg.battery.enabled:
+                raise ValueError("The energy-budget protocol requires battery accounting.")
+            # Revalidate CLI-edited fields before creating the simulator. Positive
+            # overhead gives a finite energy horizon even if the robot stops moving.
+            cfg.battery = replace(cfg.battery)
+            if cfg.battery.initial_soc <= 0.0:
+                raise ValueError("The energy-budget protocol requires positive initial charge.")
+            if cfg.battery.idle_power_w <= 0.0:
+                raise ValueError("The energy-budget protocol requires positive idle power.")
         self.battery: BatteryMonitor | None = None
         if cfg.enable_aerodynamic_effects:
             cfg.sim.enable_scene_query_support = True
@@ -124,19 +137,36 @@ class BaseEnv(DirectRLEnv):
         return torch.zeros(self.num_envs, dtype=torch.bool, device=self.device), {}
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Check task success, record criteria, and apply the episode timeout."""
+        """Snapshot task outcome and end the episode under the selected protocol."""
         if self.battery is not None:
             # DirectRLEnv resets completed environments before returning observations.
             # Clone now so the caller receives the completed episode's last interval.
             self.extras["battery"] = self.battery.snapshot()
-        terminated, criteria = self._get_success()
+        task_success, criteria = self._get_success()
         if criteria:
             self.extras["success_criteria"] = {
                 name: value.detach().clone().to(dtype=torch.bool) for name, value in criteria.items()
             }
         else:
             self.extras.pop("success_criteria", None)
-        truncated = self.episode_length_buf >= self.max_episode_length - 1
+        depleted = (
+            self.extras["battery"]["depleted"]
+            if self.battery is not None
+            else torch.zeros_like(task_success, dtype=torch.bool)
+        )
+        if self.cfg.evaluation_protocol == "energy_budget":
+            # If both conditions first appear in one interval, success before
+            # depletion was not established. Depletion therefore takes priority.
+            task_success = task_success & ~depleted
+            terminated = task_success | depleted
+            truncated = torch.zeros_like(terminated, dtype=torch.bool)
+        else:
+            terminated = task_success
+            truncated = self.episode_length_buf >= self.max_episode_length - 1
+        # A terminated episode can now be an exhausted battery, not a task
+        # success. Preserve both causes before DirectRLEnv auto-resets the scene.
+        self.extras["task_success"] = task_success.detach().clone().to(dtype=torch.bool)
+        self.extras["battery_depleted"] = depleted.detach().clone().to(dtype=torch.bool)
         return terminated, truncated
 
     def _setup_scene(self) -> None:

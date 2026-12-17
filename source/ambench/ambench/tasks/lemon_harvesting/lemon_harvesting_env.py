@@ -7,6 +7,7 @@ import logging
 import math
 import os
 from collections.abc import Sequence
+from itertools import product
 
 import isaaclab.utils.math as math_utils
 import torch
@@ -15,6 +16,8 @@ from isaaclab.sensors import ContactSensor, ContactSensorCfg
 from isaaclab.sim.utils import bind_physics_material
 from pxr import PhysxSchema, Usd, UsdPhysics, UsdShade
 
+from ambench.evaluation.lemon_delivery import update_lemon_delivery
+from ambench.evaluation.object_geometry import rigid_body_geometry_bounds
 from ambench.evaluation.stable_grasp import update_stable_grasp
 from ambench.lemon_contact_model import resolve_lemon_contact_model
 from ambench.tasks.base.base_env import BaseEnv
@@ -29,11 +32,21 @@ class LemonHarvesting(BaseEnv):
 
     def __init__(self, cfg: LemonHarvestingEnvDefaultCfg, render_mode: str | None = None, **kwargs):
         """Initialize task-local buffers derived from config values."""
+        if cfg.lemon_success_mode not in {"legacy", "released_in_bin"}:
+            raise ValueError(f"Unknown lemon_success_mode: {cfg.lemon_success_mode!r}")
+        if not math.isfinite(cfg.delivery_confirm_s) or cfg.delivery_confirm_s <= 0.0:
+            raise ValueError("delivery_confirm_s must be positive and finite.")
+        for name in ("release_force_threshold_n", "delivery_wall_margin_m", "delivery_geometry_tolerance_m"):
+            value = getattr(cfg, name)
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be non-negative and finite.")
         contact_model = resolve_lemon_contact_model(os.environ)
         cfg.lemon_contact_model = contact_model.mode
         cfg.lemon_contact_stiffness = contact_model.stiffness
         cfg.lemon_contact_damping = contact_model.damping
         self._enable_gripper_contacts = os.environ.get("AMBENCH_GRIPPER_CONTACTS", "0") == "1"
+        if cfg.lemon_success_mode == "released_in_bin" and not self._enable_gripper_contacts:
+            raise ValueError("released_in_bin success requires measured contacts: set AMBENCH_GRIPPER_CONTACTS=1.")
         if self._enable_gripper_contacts:
             if cfg.robot_profile.robot.robot_id != "fa_hexa":
                 raise ValueError("AMBENCH_GRIPPER_CONTACTS currently supports the FA-Hexa lemon task only.")
@@ -62,6 +75,11 @@ class LemonHarvesting(BaseEnv):
         self._lemon_grasped_and_detached = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
         self._lemon_anchor_pos_w = torch.zeros(self.num_envs, 3, device=self.device, dtype=torch.float32)
         self._gripper_anchor_pos_w = torch.zeros(self.num_envs, 3, device=self.device, dtype=torch.float32)
+        self._lemon_delivery_steps = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
+        # N observed samples span (N - 1) intervals, including the first valid sample.
+        self._delivery_required_steps = math.ceil(self.cfg.delivery_confirm_s / self.dt) + 1
+        if self.cfg.lemon_success_mode == "released_in_bin":
+            self._configure_delivery_geometry()
 
         # Keep the original AM-Bench protocol unless strict evaluation is requested.
         self._strict_success = os.environ.get("AMBENCH_STRICT_SUCCESS", "0") == "1"
@@ -77,6 +95,59 @@ class LemonHarvesting(BaseEnv):
                 min_grasp_time_s,
                 self._stable_grasp_required_steps,
             )
+
+    def _configure_delivery_geometry(self) -> None:
+        """Resolve actual loaded geometry once; keep it independent of nominal asset dimensions."""
+        container_body = self.container.root_physx_view.prim_paths[0]
+        lemon_body = self.lemon_object.root_physx_view.prim_paths[0]
+        container_min, container_max = rigid_body_geometry_bounds(
+            self.scene.stage,
+            container_body,
+            self.container.data.root_pos_w[0].detach().cpu().tolist(),
+            self.container.data.root_quat_w[0].detach().cpu().tolist(),
+        )
+        lemon_min, lemon_max = rigid_body_geometry_bounds(
+            self.scene.stage,
+            lemon_body,
+            self.lemon_object.data.root_pos_w[0].detach().cpu().tolist(),
+            self.lemon_object.data.root_quat_w[0].detach().cpu().tolist(),
+        )
+        goal_min, goal_max = container_min.copy(), container_max.copy()
+        goal_min[:2] += self.cfg.delivery_wall_margin_m
+        goal_max[:2] -= self.cfg.delivery_wall_margin_m
+        if (goal_max <= goal_min).any():
+            raise ValueError("delivery_wall_margin_m leaves no container interior.")
+        # Do not inset the bottom: its true floor thickness is asset-specific.
+        # The geometry center must be inside the walls and above the floor;
+        # the conservative fruit upper bound must be below the rim.
+        self._delivery_goal_min = torch.as_tensor(goal_min, dtype=torch.float32, device=self.device)
+        self._delivery_goal_max = torch.as_tensor(goal_max, dtype=torch.float32, device=self.device)
+        corners = [
+            [(lemon_max if selector else lemon_min)[axis] for axis, selector in enumerate(selectors)]
+            for selectors in product((0, 1), repeat=3)
+        ]
+        self._lemon_geometry_corners = torch.tensor(corners, dtype=torch.float32, device=self.device)
+        self.cfg.delivery_geometry = {
+            "source": "loaded_usd_body_bounds",
+            "frame": "physical_rigid_body_frame_m",
+            "containment": "geometry_center_inside_walls_above_floor_and_upper_bound_below_rim",
+            "container_body_path": container_body,
+            "lemon_body_path": lemon_body,
+            "container_outer_min_m": container_min.tolist(),
+            "container_outer_max_m": container_max.tolist(),
+            "container_goal_min_m": goal_min.tolist(),
+            "container_goal_max_m": goal_max.tolist(),
+            "lemon_body_min_m": lemon_min.tolist(),
+            "lemon_body_max_m": lemon_max.tolist(),
+            "wall_margin_xy_m": self.cfg.delivery_wall_margin_m,
+            "geometry_tolerance_m": self.cfg.delivery_geometry_tolerance_m,
+        }
+        logging.getLogger(__name__).info(
+            "Measured lemon delivery: confirm %.3fs, each target-finger force <= %.4fN, geometry=%s",
+            self.cfg.delivery_confirm_s,
+            self.cfg.release_force_threshold_n,
+            self.cfg.delivery_geometry,
+        )
 
     def _setup_scene(self):
         super()._setup_scene()
@@ -114,8 +185,11 @@ class LemonHarvesting(BaseEnv):
                 if not override:
                     return  # The original rigid mode does not require this USD layout.
                 raise RuntimeError("Cannot resolve lemon rigid body for compliant contact material.")
-            colliders = [prim for prim in Usd.PrimRange(body, Usd.TraverseInstanceProxies())
-                         if prim.HasAPI(UsdPhysics.CollisionAPI)]
+            colliders = [
+                prim
+                for prim in Usd.PrimRange(body, Usd.TraverseInstanceProxies())
+                if prim.HasAPI(UsdPhysics.CollisionAPI)
+            ]
             if not colliders:
                 if not override:
                     return
@@ -226,13 +300,15 @@ class LemonHarvesting(BaseEnv):
             if len(matches) != 1:
                 raise RuntimeError(f"Expected one rigid body for {body_name}, found {matches}")
             sensor_path = matches[0].replace(template, "/World/envs/env_.*", 1)
-            sensor = ContactSensor(ContactSensorCfg(
-                prim_path=sensor_path,
-                update_period=0.0,
-                history_length=0,
-                debug_vis=False,
-                filter_prim_paths_expr=[filter_path],
-            ))
+            sensor = ContactSensor(
+                ContactSensorCfg(
+                    prim_path=sensor_path,
+                    update_period=0.0,
+                    history_length=0,
+                    debug_vis=False,
+                    filter_prim_paths_expr=[filter_path],
+                )
+            )
             self.scene.sensors[f"gripper_contact_{side}"] = sensor
             logging.getLogger(__name__).warning("Gripper contact sensor %s: %s -> %s", side, sensor_path, filter_path)
 
@@ -257,17 +333,88 @@ class LemonHarvesting(BaseEnv):
 
     def _get_success(self) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Return lemon-delivery success and subtask criteria."""
+        if self.cfg.lemon_success_mode == "released_in_bin":
+            return self._get_measured_delivery_success()
         in_goal_region = self._is_lemon_in_container()
         gripper_width = self.robot.data.joint_pos[:, self.gripper_joint_ids].sum(dim=1)
         gripper_open = gripper_width > self.cfg.gripper_open_threshold
         lemon_delivered_released = in_goal_region & gripper_open
         grasped_and_detached = self._update_lemon_grasped_and_detached()
-        success = (
-            grasped_and_detached & lemon_delivered_released if self._strict_success else lemon_delivered_released
-        )
+        success = grasped_and_detached & lemon_delivered_released if self._strict_success else lemon_delivered_released
         return success, {
             "lemon_grasped_and_detached": grasped_and_detached,
             "lemon_delivered_released": lemon_delivered_released,
+        }
+
+    def _get_measured_delivery_success(self) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Check physical delivery and snapshot terminal evidence before auto-reset."""
+        lemon_pos = self.lemon_object.data.root_pos_w
+        container_pos = self.container.data.root_pos_w
+        lemon_quat = self.lemon_object.data.root_quat_w
+        container_quat = self.container.data.root_quat_w
+        lemon_norm = torch.linalg.vector_norm(lemon_quat, dim=-1, keepdim=True)
+        container_norm = torch.linalg.vector_norm(container_quat, dim=-1, keepdim=True)
+        pose_valid = (
+            torch.isfinite(lemon_pos).all(dim=-1)
+            & torch.isfinite(container_pos).all(dim=-1)
+            & torch.isfinite(lemon_quat).all(dim=-1)
+            & torch.isfinite(container_quat).all(dim=-1)
+            & torch.isfinite(lemon_norm[:, 0])
+            & torch.isfinite(container_norm[:, 0])
+            & (lemon_norm[:, 0] > 1.0e-8)
+            & (container_norm[:, 0] > 1.0e-8)
+        )
+        lemon_quat = lemon_quat / lemon_norm.clamp_min(1.0e-8)
+        container_quat = container_quat / container_norm.clamp_min(1.0e-8)
+        lemon_corners_w = lemon_pos[:, None, :] + math_utils.quat_apply(
+            lemon_quat[:, None, :].expand(-1, 8, -1),
+            self._lemon_geometry_corners[None, :, :].expand(self.num_envs, -1, -1),
+        )
+        corners_container = math_utils.quat_apply_inverse(
+            container_quat[:, None, :].expand(-1, 8, -1), lemon_corners_w - container_pos[:, None, :]
+        )
+        lemon_min, lemon_max = corners_container.amin(dim=1), corners_container.amax(dim=1)
+        contact_forces = self._read_gripper_contacts()["gripper_contact_force_n"]
+        self._lemon_delivery_steps, in_bin, released, confirmed = update_lemon_delivery(
+            lemon_min,
+            lemon_max,
+            contact_forces,
+            self._lemon_delivery_steps,
+            self._delivery_goal_min,
+            self._delivery_goal_max,
+            pose_valid,
+            required_steps=self._delivery_required_steps,
+            release_force_threshold_n=self.cfg.release_force_threshold_n,
+            geometry_tolerance_m=self.cfg.delivery_geometry_tolerance_m,
+        )
+        grasped = self._update_lemon_grasped_and_detached()
+        diagnostics = {
+            "simulation_time_s": self.episode_length_buf * self.dt,
+            "lemon_pos_w": lemon_pos,
+            "container_pos_w": container_pos,
+            "lemon_quat_w": lemon_quat,
+            "container_quat_w": container_quat,
+            "lemon_pos_container": math_utils.quat_apply_inverse(container_quat, lemon_pos - container_pos),
+            "lemon_center_w": lemon_corners_w.mean(dim=1),
+            "lemon_center_container": (lemon_min + lemon_max) * 0.5,
+            "lemon_min_container": lemon_min,
+            "lemon_max_container": lemon_max,
+            "container_goal_min_m": self._delivery_goal_min[None, :].expand(self.num_envs, -1),
+            "container_goal_max_m": self._delivery_goal_max[None, :].expand(self.num_envs, -1),
+            "pose_valid": pose_valid,
+            "lemon_in_bin": in_bin,
+            "lemon_released": released,
+            "delivery_candidate": in_bin & released,
+            "delivery_confirm_elapsed_s": (self._lemon_delivery_steps - 1).clamp_min(0) * self.dt,
+            "delivery_confirmed": confirmed,
+            "gripper_contact_force_n": contact_forces,
+            "gripper_width_m": self.robot.data.joint_pos[:, self.gripper_joint_ids].sum(dim=1),
+            "lemon_grasped_and_detached": grasped,
+        }
+        self.extras["task_diagnostics"] = {key: value.detach().clone() for key, value in diagnostics.items()}
+        return confirmed, {
+            "lemon_grasped_and_detached": grasped,
+            "lemon_delivered_released": confirmed,
         }
 
     def _is_lemon_in_container(self) -> torch.Tensor:
@@ -426,6 +573,7 @@ class LemonHarvesting(BaseEnv):
         self._gripper_anchor_pos_w[env_ids] = 0.0
         self._lemon_stable_grasp_steps[env_ids] = 0
         self._lemon_stable_grasp_reference[env_ids] = 0.0
+        self._lemon_delivery_steps[env_ids] = 0
 
         # Restore kinematic limes from the wall-local buffer written by the reset event.
         lime_wall_local_pos = self._lime_wall_local_pos[env_ids]

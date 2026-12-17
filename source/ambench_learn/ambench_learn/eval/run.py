@@ -41,13 +41,15 @@ def summarize_eval_rollouts(
     subtask_completion: float | None = None,
 ) -> dict[str, Any]:
     """Summarize policy eval rollouts independent of policy implementation."""
-    successes = [bool(record.get("success", False)) for record in rollout_records]
+    completed_records = [record for record in rollout_records if record.get("completed", True)]
+    successes = [bool(record.get("success", False)) and record.get("completed", True) for record in rollout_records]
     num_rollouts = len(rollout_records)
+    num_completed = len(completed_records)
     num_successes = int(sum(successes))
     if subtask_completion is None:
         subtask_values = [
             float(record["subtask_completion"])
-            for record in rollout_records
+            for record in completed_records
             if record.get("subtask_completion") is not None
         ]
         subtask_completion = float(np.mean(subtask_values)) if subtask_values else None
@@ -56,11 +58,13 @@ def summarize_eval_rollouts(
     if eval_wall_time_s is not None and num_rollouts > 0:
         seconds_per_rollout = float(eval_wall_time_s) / num_rollouts
         rollouts_per_minute = 60.0 / seconds_per_rollout if seconds_per_rollout > 0 else 0.0
-    return {
+    summary = {
         "num_rollouts": num_rollouts,
+        "num_completed_rollouts": num_completed,
+        "num_incomplete_rollouts": num_rollouts - num_completed,
         "num_successes": num_successes,
-        "success_rate": float(num_successes / num_rollouts) if num_rollouts else 0.0,
-        "success_rate_percent": float(100.0 * num_successes / num_rollouts) if num_rollouts else 0.0,
+        "success_rate": float(num_successes / num_completed) if num_completed else 0.0,
+        "success_rate_percent": float(100.0 * num_successes / num_completed) if num_completed else 0.0,
         "subtask_completion": subtask_completion,
         "subtask_completion_percent": None if subtask_completion is None else float(subtask_completion * 100.0),
         "eval_wall_time_s": eval_wall_time_s,
@@ -68,6 +72,28 @@ def summarize_eval_rollouts(
         "rollouts_per_minute": rollouts_per_minute,
         "successes": successes,
     }
+    energy_records = [record for record in completed_records if "energy_score" in record.get("battery", {})]
+    if energy_records:
+        successful = [record for record in energy_records if record.get("success", False)]
+        remaining_fractions = [
+            record["battery"]["remaining_energy_fraction"]
+            for record in successful
+            if record["battery"].get("remaining_energy_fraction") is not None
+        ]
+        first_success_times = [
+            record["battery"]["first_success_time_s"]
+            for record in successful
+            if record["battery"].get("first_success_time_s") is not None
+        ]
+        summary.update({
+            "num_energy_scored_rollouts": len(energy_records),
+            "mean_energy_score": float(np.mean([record["battery"]["energy_score"] for record in energy_records])),
+            "mean_success_remaining_energy_fraction": (
+                float(np.mean(remaining_fractions)) if remaining_fractions else None
+            ),
+            "mean_first_success_time_s": float(np.mean(first_success_times)) if first_success_times else None,
+        })
+    return summary
 
 
 def format_eval_text_report(
@@ -86,10 +112,20 @@ def format_eval_text_report(
         lines.append(f"Error: {error}")
     lines.extend(f"{key}: {value}" for key, value in metadata.items())
     lines.extend([
-        f"Completed rollouts: {summary['num_rollouts']}",
+        f"Completed rollouts: {summary.get('num_completed_rollouts', summary['num_rollouts'])}",
+        f"Incomplete rollouts: {summary.get('num_incomplete_rollouts', 0)}",
         f"Success rate: {summary['success_rate_percent']:.2f}%",
         f"Subtask completion: {_format_optional_percent(summary.get('subtask_completion_percent'))}",
     ])
+    if summary.get("mean_energy_score") is not None:
+        lines.extend([
+            f"Mean energy score: {summary['mean_energy_score']:.6f}",
+            (
+                "Mean remaining fraction on success:"
+                f" {format_metric(summary.get('mean_success_remaining_energy_fraction'))}"
+            ),
+            f"Mean first success time (s): {format_metric(summary.get('mean_first_success_time_s'), 3)}",
+        ])
     if summary.get("eval_wall_time_s") is not None:
         lines.extend([
             f"Eval wall time (s): {summary['eval_wall_time_s']:.3f}",
@@ -140,9 +176,17 @@ def print_eval_summary(
         title,
         "=" * 60,
         f"Status: {status}",
-        f"Success rate: {summary['success_rate_percent']:.2f}% ({summary['num_successes']}/{summary['num_rollouts']})",
+        (
+            f"Success rate: {summary['success_rate_percent']:.2f}% "
+            f"({summary['num_successes']}/{summary.get('num_completed_rollouts', summary['num_rollouts'])})"
+        ),
         f"Subtask completion: {_format_optional_percent(summary.get('subtask_completion_percent'))}",
     ]
+    if summary.get("num_incomplete_rollouts", 0):
+        lines.append(f"Incomplete rollouts (excluded): {summary['num_incomplete_rollouts']}")
+    if summary.get("mean_energy_score") is not None:
+        lines.append(f"Mean energy score (0-1): {summary['mean_energy_score']:.6f}")
+        lines.append(f"Mean first success time (s): {format_metric(summary.get('mean_first_success_time_s'), 3)}")
     if summary.get("eval_wall_time_s") is not None:
         lines.append(
             f"Wall time: {summary['eval_wall_time_s']:.2f}s "
@@ -340,7 +384,7 @@ class EvalRun:
         extra: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Finalize one rollout and return the canonical rollout record."""
-        tracking_records = self._tracking_records.get(rollout_idx, [])
+        tracking_records = self._tracking_records.pop(rollout_idx, [])
         tracking_summary = summarize_records(tracking_records) if self.tracking_log is not None else None
         if self.tracking_log is not None:
             self.tracking_log.finish_rollout(
@@ -426,7 +470,7 @@ class EvalRun:
                 video_folder=video_folder,
                 status=status,
                 error=error,
-                title="Evaluation Results" if status == "completed" else f"Evaluation {status.capitalize()}",
+                title=("Evaluation Results" if status == "completed" else f"Evaluation {status.capitalize()}"),
             )
         return payload
 

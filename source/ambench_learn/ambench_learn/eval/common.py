@@ -220,12 +220,14 @@ def wrap_video(
     camera_names: Sequence[str],
     name_prefix: str,
     record_video_cls: type[Any],
+    streaming: bool = False,
 ) -> tuple[Any, Path | None]:
     """Wrap an environment with the canonical video settings when requested."""
 
     if not enabled:
         return env, None
     video_dir = Path(output_dir) / "videos"
+    streaming_kwargs = {"streaming": True} if streaming else {}
     env = record_video_cls(
         env,
         video_folder=str(video_dir),
@@ -234,6 +236,7 @@ def wrap_video(
         fps=30,
         frame_skip=4,
         output_format="mp4",
+        **streaming_kwargs,
     )
     return env, video_dir
 

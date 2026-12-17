@@ -11,6 +11,7 @@ import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import gymnasium as gym
 import numpy as np
@@ -40,6 +41,7 @@ class RecordVideo(gym.Wrapper):
         frame_skip: int = 1,
         output_format: str = "gif",
         gc_trigger: Callable[[int], bool] | None = lambda episode: True,
+        streaming: bool = False,
     ) -> None:
         super().__init__(env)
         self.video_folder = Path(video_folder).resolve()
@@ -64,6 +66,7 @@ class RecordVideo(gym.Wrapper):
                 frame_skip=frame_skip,
                 output_format=output_format,
                 gc_trigger=gc_trigger,
+                streaming=streaming,
             )
             for env_id in range(self.num_envs)
         ]
@@ -112,7 +115,6 @@ class RecordVideo(gym.Wrapper):
                     writer.finalize_episode(self.episode_ids[env_id])
         super().close()
 
-
     # AMBENCH_VIDEO_SUCCESS_LABEL
     def label_episode(self, env_id, episode_idx, success):
         if self.episode_ids[env_id] == episode_idx:
@@ -122,17 +124,13 @@ class RecordVideo(gym.Wrapper):
             writer.reset()
 
         label = "TRUE" if success else "FALSE"
-        pattern = (
-            f"{self.name_prefix}-*-env{env_id}-eps{episode_idx}.*"
-        )
+        pattern = f"{self.name_prefix}-*-env{env_id}-eps{episode_idx}.*"
 
         for src in self.video_folder.glob(pattern):
             if src.suffix not in (".mp4", ".gif"):
                 continue
 
-            dst = src.with_name(
-                f"{src.stem}-{label}{src.suffix}"
-            )
+            dst = src.with_name(f"{src.stem}-{label}{src.suffix}")
 
             if dst.exists():
                 raise FileExistsError(dst)
@@ -157,7 +155,7 @@ class RecordVideo(gym.Wrapper):
 
 
 class _EpisodeVideoWriter:
-    """Collect frames for one episode and persist them as video artifacts."""
+    """Persist one episode, optionally encoding MP4 frames as they arrive."""
 
     def __init__(
         self,
@@ -169,6 +167,7 @@ class _EpisodeVideoWriter:
         frame_skip: int = 1,
         output_format: str = "gif",
         gc_trigger: Callable[[int], bool] | None = lambda episode: True,
+        streaming: bool = False,
     ) -> None:
         self.output_dir = Path(output_dir).resolve()
         self.env_id = env_id
@@ -177,15 +176,20 @@ class _EpisodeVideoWriter:
         self.frame_skip = max(1, frame_skip)
         self.output_format = output_format
         self.gc_trigger = gc_trigger
+        self.streaming = streaming
+        if streaming and output_format != "mp4":
+            raise ValueError("Streaming video recording requires output_format='mp4'.")
 
         self._frames: dict[str, list[np.ndarray]] = {}
+        self._streams: dict[str, Any] = {}
+        self._stream_paths: dict[str, Path] = {}
         self._step_count = 0
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def has_data(self) -> bool:
-        return any(frames for frames in self._frames.values())
+        return bool(self._streams) or any(frames for frames in self._frames.values())
 
     def add_step(self, images: dict[str, Any] | None) -> None:
         if not images:
@@ -196,13 +200,54 @@ class _EpisodeVideoWriter:
         if should_capture:
             for stream_name, image in images.items():
                 preview = depth_to_preview_rgb(image) if stream_name.endswith(DEPTH_SUFFIX) else np.asarray(image)
-                self._frames.setdefault(stream_name, []).append(preview)
+                if self.streaming:
+                    if stream_name not in self._streams:
+                        import imageio.v2 as imageio
+
+                        # Each incomplete clip has a unique path, so an interrupted
+                        # run never replaces a completed episode's evidence.
+                        partial_path = (
+                            self.output_dir
+                            / f".{self.name_prefix}-{stream_name}-env{self.env_id}-{uuid4().hex}.partial.mp4"
+                        )
+                        self._stream_paths[stream_name] = partial_path
+                        self._streams[stream_name] = imageio.get_writer(
+                            str(partial_path),
+                            format="FFMPEG",
+                            mode="I",
+                            fps=self.fps,
+                            codec="libx264",
+                            macro_block_size=2,
+                        )
+                    self._streams[stream_name].append_data(preview)
+                else:
+                    self._frames.setdefault(stream_name, []).append(preview)
 
         self._step_count += 1
 
     def finalize_episode(self, episode_idx: int) -> None:
         if not self.has_data:
             self.reset()
+            return
+
+        if self.streaming:
+            errors = []
+            for camera_name, writer in self._streams.items():
+                file_path = self.output_dir / f"{self.name_prefix}-{camera_name}-env{self.env_id}-eps{episode_idx}.mp4"
+                try:
+                    writer.close()
+                    if file_path.exists():
+                        raise FileExistsError(file_path)
+                    self._stream_paths[camera_name].rename(file_path)
+                    logger.info("Saved video to %s", file_path)
+                except Exception as error:
+                    errors.append(error)
+                    logger.exception("Failed to finalize video to %s", file_path)
+            self._streams = {}
+            self._stream_paths = {}
+            self.reset()
+            if errors:
+                raise RuntimeError("Could not finalize streamed episode video.") from errors[0]
             return
 
         for camera_name, frames in self._frames.items():
@@ -237,5 +282,9 @@ class _EpisodeVideoWriter:
         self.reset()
 
     def reset(self) -> None:
+        for writer in self._streams.values():
+            writer.close()
+        self._streams = {}
+        self._stream_paths = {}
         self._frames = {}
         self._step_count = 0

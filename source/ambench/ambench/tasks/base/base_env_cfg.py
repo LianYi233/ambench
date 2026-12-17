@@ -71,8 +71,10 @@ class BaseEnvCfg(DirectRLEnvCfg):
     enable_aerodynamic_effects: bool = False
     enable_wind_effect: bool = False
 
-    # Monitoring only: excluded from policy observations and task termination.
+    # Battery data remain excluded from policy observations. The energy protocol
+    # changes episode termination without changing controller or actuator physics.
     battery: BatteryCfg = BatteryCfg()
+    evaluation_protocol: str = "legacy"
 
     action_noise_model: NoiseModelCfg | NoiseModelWithAdditiveBiasCfg | None = None
     observation_noise_model: NoiseModelCfg | NoiseModelWithAdditiveBiasCfg | None = None
