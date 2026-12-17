@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ import torch
 
 from ambench.utils.image_processing import depth_to_preview_rgb
 
+from .live_preview import LivePreview
 from .utils import (
     DEPTH_SUFFIX,
     capture_camera_frames,
@@ -57,6 +59,9 @@ class RecordVideo(gym.Wrapper):
         self.num_envs = getattr(self.env.unwrapped, "num_envs", 1)
         self.episode_ids = [-1 for _ in range(self.num_envs)]
         self.recording = False
+        self._preview = None
+        if os.environ.get("AMBENCH_LIVE_PREVIEW") == "1" and self.num_envs == 1 and streaming:
+            self._preview = LivePreview(self.video_folder.parent)
         self._writers = [
             _EpisodeVideoWriter(
                 self.video_folder,
@@ -98,7 +103,9 @@ class RecordVideo(gym.Wrapper):
             # Capture the post-step frame before finalizing done envs so the
             # terminal frame stays with the current episode instead of creating
             # a one-frame "next episode" clip.
-            self._capture_frame()
+            images = self._capture_frame()
+            if self._preview is not None:
+                self._preview.update(self.episode_ids[0], images, obs, info, terminal=bool(done_mask[0]))
 
             for env_id, writer in enumerate(self._writers):
                 if env_id < len(done_mask) and done_mask[env_id]:
@@ -109,6 +116,8 @@ class RecordVideo(gym.Wrapper):
         return obs, reward, terminated, truncated, info
 
     def close(self):
+        if self._preview is not None:
+            self._preview.close()
         if self.recording:
             for env_id, writer in enumerate(self._writers):
                 if writer.has_data:
@@ -138,10 +147,13 @@ class RecordVideo(gym.Wrapper):
             src.rename(dst)
             logger.info("Labeled video: %s", dst)
 
-    def _capture_frame(self) -> None:
+    def _capture_frame(self) -> dict[str, np.ndarray]:
         captured_any = False
+        first_camera_frames = {}
         for env_id, writer in enumerate(self._writers):
             images = capture_camera_frames(self.env, env_id, self.camera_names, data_types=("rgb", "depth"))
+            if env_id == 0:
+                first_camera_frames = images
             if images:
                 captured_any = True
             writer.add_step(images)
@@ -152,6 +164,7 @@ class RecordVideo(gym.Wrapper):
                 f" Requested camera names: {self.camera_names}."
                 " Video recording requires at least one valid camera sensor."
             )
+        return first_camera_frames
 
 
 class _EpisodeVideoWriter:

@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>柠檬采摘监测台 · AM-Bench</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="wrap flex top">
+        <div class="flex brand">
+          <svg viewBox="0 0 40 40" width="39" height="39" aria-hidden="true">
+            <path fill="#285ef5" d="M20 1 37 10.5v19L20 39 3 29.5v-19z" />
+            <g stroke="white" fill="none" stroke-width="2.15" stroke-linecap="round">
+              <path d="m14 14 12 12m0-12L14 26" />
+              <circle cx="12" cy="12" r="3.8" />
+              <circle cx="28" cy="12" r="3.8" />
+              <circle cx="12" cy="28" r="3.8" />
+              <circle cx="28" cy="28" r="3.8" />
+            </g>
+            <path fill="white" d="m20 14 6 6-6 6-6-6z" /></svg
+          >AM-Bench
+        </div>
+        <h1>柠檬采摘监测台</h1>
+        <span id="mode" class="pill">仿真回放</span>
+        <div class="flex picker push">
+          <button id="prev" title="上一回合" data-i="prev"></button>
+          <label class="flex"
+            ><select id="episodes" aria-label="选择回合"></select
+            ><i data-i="down"></i
+          ></label>
+          <button id="next" title="下一回合" data-i="next"></button>
+        </div>
+        <button id="follow" class="outline flex" hidden><i data-i="radio"></i>跟随实时</button>
+        <button class="outline" id="info" title="评测信息与快捷键" data-i="info"></button>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="left">
+        <section class="card player" id="player">
+          <div id="stage">
+            <div id="media"></div>
+            <div id="empty">正在读取评测记录…</div>
+            <div class="flex hud">
+              <span class="glass flex"><i data-i="camera"></i><span id="view">第三人称</span></span>
+              <span class="glass flex" id="frameTime" hidden></span>
+              <label class="glass flex push" id="angles" hidden
+                ><i data-i="layers"></i
+                ><select aria-label="主画面" id="cameraList"></select
+              ></label>
+              <button class="glass" id="swap" title="交换主副视角  V" data-i="swap"></button>
+              <button class="glass" id="full" title="全屏  F" data-i="full"></button>
+            </div>
+            <button id="pip" title="将副画面切换为主视角" hidden>
+              <span id="subview">腕部相机</span><i data-i="expand"></i>
+            </button>
+          </div>
+          <div class="flex controls">
+            <button id="play" class="primary" title="播放或暂停  空格" data-i="play"></button>
+            <button id="back" title="后退 1 秒  ←" data-i="back"></button>
+            <button id="forward" title="前进 1 秒  →" data-i="forward"></button>
+            <span class="time"><b id="now">00:00.0</b> <em id="total">/ 00:00.0</em></span>
+            <div class="progress">
+              <input id="timeline" type="range" min="0" max="30" step=".001" value="0" aria-label="仿真时间" />
+              <div id="ticks"></div>
+            </div>
+            <label id="rate" class="flex"
+              ><select aria-label="播放速度" id="speed">
+                <option value=".25">0.25×</option>
+                <option value=".5">0.5×</option>
+                <option value="1" selected>1.0×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2.0×</option>
+                <option value="4">4.0×</option></select
+              ><i data-i="down"></i
+            ></label>
+            <span class="push" id="liveNote" hidden></span>
+          </div>
+        </section>
+        <section class="card graph">
+          <div class="flex line">
+            <h2><i data-i="wave"></i>遥测曲线</h2>
+            <div id="legend" class="flex"></div>
+            <div class="flex tabs push" id="charts">
+              <button data-key="power" class="active">功率</button>
+              <button data-key="soc">电量</button>
+              <button data-key="left">接触力</button>
+              <button data-key="width">开度</button>
+            </div>
+          </div>
+          <div id="chart">
+            <svg id="plot" aria-label="遥测数据随仿真时间的变化" role="img"></svg>
+            <div id="tooltip" hidden></div>
+          </div>
+        </section>
+      </div>
+      <aside>
+        <section class="card power">
+          <div class="flex line">
+            <h2><i data-i="battery"></i>电池状态</h2>
+            <button id="energyType" class="tag push">仿真值</button>
+          </div>
+          <div class="charge flex"><b id="soc">—</b><small>%</small><span class="push" id="remaining"></span></div>
+          <div class="gauge"><div id="level"></div></div>
+          <div class="flex watts">
+            <div>
+              已用电量<strong><span id="wh">—</span> <small>Wh</small></strong>
+            </div>
+            <div>
+              瞬时功率<strong><span id="power">—</span> <small>W</small></strong>
+            </div>
+          </div>
+        </section>
+        <section class="card state">
+          <div class="flex line">
+            <h2><i data-i="drone"></i>机臂状态</h2>
+            <span class="tag push" id="touch" hidden></span>
+          </div>
+          <div class="flight">
+            <div>
+              <span>飞行高度</span><strong><b id="height">—</b> <small>m</small></strong
+              ><svg aria-hidden="true" id="heightSpark" class="spark"></svg>
+            </div>
+            <div>
+              <span>机身倾角</span><strong><b id="tilt">—</b><small>°</small></strong
+              ><svg aria-hidden="true" id="tiltSpark" class="spark"></svg>
+            </div>
+            <div>
+              <span>末端误差</span><strong><b id="error">—</b> <small>mm</small></strong
+              ><svg aria-hidden="true" id="errorSpark" class="spark"></svg>
+            </div>
+          </div>
+          <div id="forces">
+            <div>
+              夹爪开度
+              <div><i id="widthBar"></i></div>
+              <strong><b id="width">—</b> <small>mm</small></strong>
+            </div>
+            <div>
+              左指接触力
+              <div><i id="leftBar"></i></div>
+              <strong><b id="left">—</b> <small>N</small></strong>
+            </div>
+            <div>
+              右指接触力
+              <div><i id="rightBar"></i></div>
+              <strong><b id="right">—</b> <small>N</small></strong>
+            </div>
+          </div>
+        </section>
+        <section class="card log">
+          <div class="flex line">
+            <h2><i data-i="history"></i>关键事件</h2>
+            <span id="outcome" class="push tag" hidden></span>
+          </div>
+          <div id="events"></div>
+        </section>
+      </aside>
+      <footer class="flex">
+        <i data-i="layers"></i><span id="model"></span><span id="sourceNote" class="push"></span>
+      </footer>
+    </main>
+    <div id="toast" role="status" hidden></div>
+    <dialog id="details">
+      <div class="flex">
+        <h2><i data-i="info"></i>评测信息</h2>
+        <button class="push" id="close" title="关闭" data-i="close"></button>
+      </div>
+      <dl id="facts"></dl>
+      <div id="explain"></div>
+      <p class="keys">空格 播放或暂停　← → 跳转 1 秒　V 交换视角　F 全屏</p>
+    </dialog>
+    <script src="app.js"></script>
+  </body>
+</html>
