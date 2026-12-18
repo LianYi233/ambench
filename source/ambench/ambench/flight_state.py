@@ -25,6 +25,20 @@ FLIGHT_STATE_DIMS = {
 FLIGHT_STATE_DIM = sum(FLIGHT_STATE_DIMS.values())
 FLIGHT_STATE_FRAME = "env_origin_world_wxyz"
 
+# The first four state fields form the measured anchor for OpenPI's
+# base_joint_relative decoder. The resulting physical actions are absolute.
+WHOLEBODY_STATE_FIELDS = (
+    "base_pos",
+    "base_quat",
+    "arm_joint_pos",
+    "gripper_width",
+    "base_lin_vel",
+    "base_ang_vel",
+    "ee_pos_in_base",
+    "ee_quat_in_base",
+)
+WHOLEBODY_ACTION_FIELDS = ("base_pos", "base_quat", "arm_joint_pos", "gripper_command")
+
 
 def validate_flight_field(name: str, value: object) -> np.ndarray:
     """Validate one measured field, preserving the recorded quaternion values."""

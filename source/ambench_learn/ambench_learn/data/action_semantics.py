@@ -127,8 +127,9 @@ def resolve_current_base_joint_action(env: Any, env_index: int = 0) -> torch.Ten
     is_first_step = getattr(env_unwrapped, "is_first_step", None)
     is_reset_anchor = bool(is_first_step[env_index]) if is_first_step is not None else False
     if not is_reset_anchor and hasattr(env_unwrapped, "actions") and env_unwrapped.actions.shape[-1] == 12:
+        # BaseEnv caches the public command before the direct pipeline adds
+        # env_origins. Only the measured reset pose below needs conversion.
         current_action = env_unwrapped.actions[env_index].to(dtype=torch.float32).clone()
-        current_action[BASE_JOINT_POS_SLICE] -= env_origin
         current_action[BASE_JOINT_QUAT_SLICE] = normalize_quat(current_action[BASE_JOINT_QUAT_SLICE])
         return current_action
 

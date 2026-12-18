@@ -2,12 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Matched 8D/21D and 10D/23D Pi0.5 baselines without editing ext/openpi.
-
-The extra flight state is normalized and tokenized by Pi0.5's existing
-discrete-state input path. It does not create a new action head or a new
-flight command space: the physical output remains an 8D EE command.
-"""
+"""Pi0.5 EE and whole-body variants using the original padded network and discrete state tokens."""
 
 from __future__ import annotations
 
@@ -16,18 +11,24 @@ import logging
 from pathlib import Path
 
 import numpy as np
+from ambench.flight_state import (
+    FLIGHT_STATE_DIMS,
+    FLIGHT_STATE_FRAME,
+    WHOLEBODY_ACTION_FIELDS,
+    WHOLEBODY_STATE_FIELDS,
+)
 from inputs import (
     FORCE_FIELD,
     FORCE_KEY,
     VARIANTS,
+    WHOLEBODY_ACTION_DIM,
     FlightAwareInputs,
+    WholeBodyInputs,
     variant_state_dim,
 )
 from openpi import transforms
 from openpi.shared import normalize
 from openpi.training import config
-
-from ambench.flight_state import FLIGHT_STATE_DIMS, FLIGHT_STATE_FRAME
 
 LOCAL_BASE_CONFIG = "pi05_am_bench_lemon_compliant"
 PUBLIC_BASE_CONFIG = "pi05_am_bench_multitask_openpi_original_20hz_h50_ee_local_relative"
@@ -37,7 +38,7 @@ DATASET_ID = "am_bench/lemon_flight80"
 def make_config(
     *,
     variant: str = "ee-flight",
-    dataset_id: str = DATASET_ID,
+    dataset_id: str | None = None,
     base_config: str | None = None,
     exp_name: str | None = None,
     weights: str | None = None,
@@ -56,6 +57,8 @@ def make_config(
     """
     if variant not in VARIANTS:
         raise ValueError(f"Unknown input variant: {variant}")
+    if dataset_id is None:
+        dataset_id = "am_bench/lemon_wholebody116" if variant == "wholebody" else DATASET_ID
     if steps <= 0 or batch_size <= 0:
         raise ValueError("Training steps and batch size must be positive.")
     if not dataset_id or Path(dataset_id).is_absolute() or ".." in Path(dataset_id).parts:
@@ -81,6 +84,10 @@ def make_config(
     ):
         raise ValueError("Expected discrete-state Pi0.5, action horizon 50 and sufficient internal state padding.")
 
+    wholebody = variant == "wholebody"
+    if wholebody and base.model.action_dim != 32:
+        raise ValueError("Whole-body fine-tuning expects the original 32D Pi0.5 network.")
+    representation = "base_joint_relative" if wholebody else "ee_local_relative"
     force_aware, flight_aware = VARIANTS[variant]
     # Only inherit the public base data-factory fields, not another wrapper's
     # additional sensor flags. Each variant gets its own normalization assets.
@@ -89,6 +96,7 @@ def make_config(
     }
     fields.update(
         repo_id=dataset_id,
+        action_representation=representation,
         assets=config.AssetsConfig(assets_dir=None, asset_id=dataset_id),
         force_aware=force_aware,
         flight_aware=flight_aware,
@@ -97,19 +105,24 @@ def make_config(
     for key in ("force_fields", "flight_state_fields", "flight_state_frame"):
         metadata.pop(key, None)
     metadata.update(
-        action_representation="ee_local_relative",
+        action_representation=representation,
         baseline_parent_config=base.name,
         dataset_id=dataset_id,
         input_variant=variant,
         force_aware=force_aware,
         flight_aware=flight_aware,
         state_dim=state_dim,
-        physical_action_dim=8,
+        physical_action_dim=WHOLEBODY_ACTION_DIM if wholebody else 8,
     )
     if force_aware:
         metadata["force_fields"] = ["left_N", "right_N"]
     if flight_aware:
         metadata.update(flight_state_fields=list(FLIGHT_STATE_DIMS), flight_state_frame=FLIGHT_STATE_FRAME)
+    if wholebody:
+        metadata.update(
+            state_fields=list(WHOLEBODY_STATE_FIELDS),
+            physical_action_fields=list(WHOLEBODY_ACTION_FIELDS),
+        )
     overrides = {}
     if assets_base_dir is not None:
         overrides["assets_base_dir"] = assets_base_dir
@@ -136,10 +149,10 @@ def make_config(
     return cfg
 
 
-def validate_stats(directory: Path, state_dim: int) -> dict:
-    """Reject stale 8D statistics while allowing genuinely constant telemetry."""
+def validate_stats(directory: Path, state_dim: int, action_dim: int = 8) -> dict:
+    """Reject mismatched statistics while allowing genuinely constant telemetry."""
     stats = normalize.load(directory)
-    for key, dimension in (("state", state_dim), ("actions", 8)):
+    for key, dimension in (("state", state_dim), ("actions", action_dim)):
         if key not in stats:
             raise ValueError(f"Normalization statistics lack {key}.")
         entry = stats[key]
@@ -154,14 +167,17 @@ def validate_stats(directory: Path, state_dim: int) -> dict:
 
 @dataclasses.dataclass(frozen=True)
 class FlightAwareDataConfig(config.LeRobotAmBenchDataConfig):
-    """Extend only sensor inputs; preserve the upstream action-output cache."""
+    """Extend the upstream data transform while preserving the matching output cache."""
 
     force_aware: bool = False
     flight_aware: bool = True
 
     def create(self, assets_dirs: Path, model_config) -> config.DataConfig:
-        if self.action_representation != "ee_local_relative" or self.include_base_image:
-            raise ValueError("Flight-state baselines require EE-local-relative actions and the existing wrist image.")
+        wholebody = self.action_representation == "base_joint_relative"
+        if self.include_base_image or (not wholebody and self.action_representation != "ee_local_relative"):
+            raise ValueError("Expected wrist-only observations and a relative EE or base/joint interface.")
+        if wholebody and (not self.flight_aware or self.force_aware):
+            raise ValueError("The 25D whole-body variant requires flight state without force channels.")
         if not model_config.pi05 or not model_config.discrete_state_input:
             raise ValueError("Flight-state baselines require Pi0.5 discrete-state tokenization.")
         base = super().create(assets_dirs, model_config)
@@ -174,12 +190,14 @@ class FlightAwareDataConfig(config.LeRobotAmBenchDataConfig):
             extra_fields[FORCE_KEY] = FORCE_FIELD
         if self.flight_aware:
             extra_fields.update({"am_bench/" + name: name for name in FLIGHT_STATE_DIMS})
+        if wholebody:
+            extra_fields.update({"am_bench/ee_pos": "ee_pos", "am_bench/ee_quat": "ee_quat"})
+            wrapper = WholeBodyInputs(inputs[0])
+        else:
+            wrapper = FlightAwareInputs(inputs[0], force_aware=self.force_aware, flight_aware=self.flight_aware)
         new_repack = dataclasses.replace(repack[0], structure={**repack[0].structure, **extra_fields})
         return dataclasses.replace(
             base,
             repack_transforms=dataclasses.replace(base.repack_transforms, inputs=[new_repack]),
-            data_transforms=dataclasses.replace(
-                base.data_transforms,
-                inputs=[FlightAwareInputs(inputs[0], force_aware=self.force_aware, flight_aware=self.flight_aware)],
-            ),
+            data_transforms=dataclasses.replace(base.data_transforms, inputs=[wrapper]),
         )

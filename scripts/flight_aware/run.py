@@ -22,7 +22,11 @@ for package_path in (ROOT / "source" / "ambench", OPENPI / "src", OPENPI / "scri
     sys.path.insert(0, str(package_path))
 
 import distributed_runtime as runtime  # noqa: E402
-from ambench.flight_state import FLIGHT_STATE_DIMS, FLIGHT_STATE_FRAME, assemble_flight_state  # noqa: E402
+from ambench.flight_state import (  # noqa: E402
+    FLIGHT_STATE_DIMS,
+    FLIGHT_STATE_FRAME,
+    assemble_flight_state,
+)
 from inputs import FORCE_FIELD, FORCE_KEY, VARIANTS  # noqa: E402
 
 
@@ -34,7 +38,7 @@ def dataset_path(cfg) -> Path:
     info = json.loads((path / "meta" / "info.json").read_text())
     if info["fps"] != 20 or info["total_frames"] <= 0 or info["total_episodes"] <= 0:
         raise ValueError("Expected a nonempty 20 Hz exported dataset for the existing H50 baseline.")
-    expected_features = {"actions": 8}
+    expected_features = {"actions": cfg.policy_metadata["physical_action_dim"]}
     if cfg.data.force_aware:
         expected_features[FORCE_FIELD] = 2
     if cfg.data.flight_aware:
@@ -44,6 +48,10 @@ def dataset_path(cfg) -> Path:
             raise ValueError("Dataset flight-state frame is missing or incompatible; re-export measured telemetry.")
         if schema.get("flight_state_fields") != list(FLIGHT_STATE_DIMS):
             raise ValueError("Dataset flight-state field order is missing or incompatible.")
+        if cfg.policy_metadata["input_variant"] == "wholebody":
+            if schema.get("action_semantics") != "base_joint_absolute":
+                raise ValueError("The 12D labels must be absolute base, joint and gripper targets.")
+            expected_features.update(arm_joint_pos=4, ee_pos=3, ee_quat=4, gripper_width=1)
     for name, dimension in expected_features.items():
         if tuple(info.get("features", {}).get(name, {}).get("shape", ())) != (dimension,):
             raise ValueError(f"Exported feature {name} must have shape ({dimension},).")
@@ -111,9 +119,10 @@ def compute_norm(cfg) -> None:
         raise RuntimeError(f"Normalization visited {frames_seen}/{len(raw_dataset)} frames.")
     output = cfg.assets_dirs / cfg.data.repo_id
     normalize.save(output, {key: accumulator.get_statistics() for key, accumulator in accumulators.items()})
-    validate_stats(output, cfg.policy_metadata["state_dim"])
+    action_dim = cfg.policy_metadata["physical_action_dim"]
+    validate_stats(output, cfg.policy_metadata["state_dim"], action_dim)
     runtime.write_normalization_manifest(output, normalization_context(cfg, path), frames_seen)
-    print(f"[OK] {frames_seen} frames; state={cfg.policy_metadata['state_dim']}D, action=8D; stats={output}")
+    print(f"[OK] {frames_seen} frames; state={cfg.policy_metadata['state_dim']}D, action={action_dim}D; stats={output}")
 
 
 def check(cfg) -> None:
@@ -124,7 +133,9 @@ def check(cfg) -> None:
 
     path = dataset_path(cfg)
     stats_dir = cfg.assets_dirs / cfg.data.repo_id
-    stats = validate_stats(stats_dir, cfg.policy_metadata["state_dim"])
+    wholebody = cfg.policy_metadata["input_variant"] == "wholebody"
+    action_dim = cfg.policy_metadata["physical_action_dim"]
+    stats = validate_stats(stats_dir, cfg.policy_metadata["state_dim"], action_dim)
     runtime.verify_normalization_manifest(stats_dir, normalization_context(cfg, path))
     dc = cfg.data.create(cfg.assets_dirs, cfg.model)
     dataset = data_loader.create_torch_dataset(dc, cfg.model.action_horizon, cfg.model)
@@ -133,21 +144,35 @@ def check(cfg) -> None:
     base_transform = dc.data_transforms.inputs[0].base_inputs
     model_transform = transforms.compose(dc.model_transforms.inputs)
     norm = transforms.Normalize(stats, use_quantiles=dc.use_quantile_norm)
+    if wholebody:
+        decode = transforms.compose(
+            [
+                *dc.model_transforms.outputs,
+                transforms.Unnormalize(stats, use_quantiles=dc.use_quantile_norm),
+                *dc.data_transforms.outputs,
+            ]
+        )
     examples = []
     for index in sorted(set(np.linspace(0, len(dataset) - 1, min(5, len(dataset)), dtype=int).tolist())):
         example = repack(dataset[index])
-        original = base_transform(dict(example))
+        original_input = dict(example)
+        if wholebody:
+            flight = assemble_flight_state(example, prefix="am_bench/")
+            original_input["am_bench/base_quat"] = flight[3:7]
+        original = base_transform(original_input)
         enriched = data_transform(dict(example))
-        np.testing.assert_array_equal(enriched["state"][:8], original["state"])
+        np.testing.assert_array_equal(enriched["state"][:action_dim], original["state"])
         np.testing.assert_array_equal(enriched["actions"], original["actions"])
         if cfg.data.force_aware:
             np.testing.assert_array_equal(enriched["state"][8:10], example[FORCE_KEY])
-        if cfg.data.flight_aware:
+        if wholebody:
+            np.testing.assert_array_equal(enriched["state"][12:18], flight[7:])
+        elif cfg.data.flight_aware:
             np.testing.assert_array_equal(enriched["state"][-13:], assemble_flight_state(example, prefix="am_bench/"))
         if enriched["state"].shape != (cfg.policy_metadata["state_dim"],):
             raise ValueError("The unpadded state has the wrong dimension.")
-        if enriched["actions"].shape != (cfg.model.action_horizon, 8):
-            raise ValueError("The original physical action dimension/horizon changed.")
+        if enriched["actions"].shape != (cfg.model.action_horizon, action_dim):
+            raise ValueError("Physical action dimension or horizon differs from the policy config.")
         live = {key: value for key, value in example.items() if key != "actions"}
         np.testing.assert_array_equal(data_transform(live)["state"], enriched["state"])
         processed = model_transform(norm(enriched))
@@ -155,6 +180,15 @@ def check(cfg) -> None:
             raise ValueError("State padding does not match the model.")
         if processed["actions"].shape != (cfg.model.action_horizon, cfg.model.action_dim):
             raise ValueError("Action padding does not match the model.")
+        if wholebody:
+            # The live transform above must seed the SAME output cache used by serving.
+            recovered = decode({"state": processed["state"], "actions": processed["actions"]})["actions"]
+            reference = np.asarray(example["actions"])
+            np.testing.assert_allclose(recovered[:, :3], reference[:, :3], atol=1e-5)
+            np.testing.assert_allclose(recovered[:, 7:], reference[:, 7:], atol=1e-5)
+            q = reference[:, 3:7] / np.linalg.norm(reference[:, 3:7], axis=-1, keepdims=True)
+            q = np.where(np.sum(recovered[:, 3:7] * q, axis=-1, keepdims=True) < 0, -q, q)
+            np.testing.assert_allclose(recovered[:, 3:7], q, atol=1e-5)
         token_count = int(np.asarray(processed["tokenized_prompt_mask"]).sum())
         if token_count >= cfg.model.max_token_len:
             raise ValueError("State/prompt token budget is exhausted; inspect possible truncation before training.")
@@ -165,7 +199,14 @@ def check(cfg) -> None:
 
     # Probe only the newly added input, keeping images, prompt and action labels
     # fixed. Constant hover channels are valid and must not fail normalization.
-    if cfg.data.flight_aware:
+    if wholebody:
+        # Keep the relative-action anchor fixed. Only perturb the two velocity vectors.
+        slices = [
+            ("am_bench/" + name, component, offset + component)
+            for name, offset in (("base_lin_vel", 12), ("base_ang_vel", 15))
+            for component in range(3)
+        ]
+    elif cfg.data.flight_aware:
         offset = 8 + 2 * cfg.data.force_aware
         slices = []
         for name, dimension in FLIGHT_STATE_DIMS.items():
@@ -189,6 +230,8 @@ def check(cfg) -> None:
             raise RuntimeError("Changing the added sensor input did not change Pi0.5 state tokens.")
         np.testing.assert_array_equal(lower["actions"], upper["actions"])
         print(f"[OK] Added input {key}[{component}] changes state tokens while action labels stay identical.")
+    elif wholebody:
+        logging.getLogger(__name__).warning("Constant velocity quantiles prevent the token sensitivity check.")
     elif cfg.data.flight_aware:
         lower = model_transform(norm(data_transform(low)))
         detected = False
@@ -204,7 +247,7 @@ def check(cfg) -> None:
             )
     elif cfg.data.force_aware:
         logging.warning("Contact force quantiles are constant; no token-sensitivity probe was possible.")
-    print("[OK] Training/serving state parity, original 8D physical actions and model padding.")
+    print(f"[OK] Training/serving state parity, {action_dim}D physical actions and model padding.")
 
 
 def train(cfg) -> None:
@@ -226,7 +269,7 @@ def train(cfg) -> None:
         try:
             path = dataset_path(cfg)
             stats_dir = cfg.assets_dirs / cfg.data.repo_id
-            validate_stats(stats_dir, cfg.policy_metadata["state_dim"])
+            validate_stats(stats_dir, cfg.policy_metadata["state_dim"], cfg.policy_metadata["physical_action_dim"])
             norm_digest = runtime.verify_normalization_manifest(stats_dir, normalization_context(cfg, path))
             if not cfg.resume and (
                 not cfg.pytorch_weight_path or not (Path(cfg.pytorch_weight_path) / "model.safetensors").is_file()
@@ -283,13 +326,15 @@ def serve(cfg, *, port: int, checkpoint: str | None, device: str, seed: int) -> 
     if not (ckpt / "model.safetensors").is_file():
         raise FileNotFoundError(ckpt / "model.safetensors")
     manifest_file = ckpt.parent / "input_manifest.json"
+    if cfg.policy_metadata["input_variant"] == "wholebody" and not manifest_file.is_file():
+        raise FileNotFoundError(f"A whole-body checkpoint requires its training manifest: {manifest_file}")
     if manifest_file.is_file():
         saved = json.loads(manifest_file.read_text())
         for key, value in cfg.policy_metadata.items():
             if saved.get(key) != value:
                 raise ValueError(f"Checkpoint input manifest differs on {key}: {saved.get(key)!r} != {value!r}")
     stats_dir = ckpt / "assets" / cfg.data.repo_id
-    stats = validate_stats(stats_dir, cfg.policy_metadata["state_dim"])
+    stats = validate_stats(stats_dir, cfg.policy_metadata["state_dim"], cfg.policy_metadata["physical_action_dim"])
     if manifest_file.is_file() and saved.get("normalization_sha256"):
         if runtime.normalization_sha256(stats_dir / "norm_stats.json") != saved["normalization_sha256"]:
             raise ValueError("Checkpoint-local normalization differs from the training manifest.")
@@ -305,7 +350,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("norm", "check", "train", "serve"))
     parser.add_argument("--variant", choices=tuple(VARIANTS), default="ee-flight")
-    parser.add_argument("--dataset-id", default="am_bench/lemon_flight80")
+    parser.add_argument("--dataset-id")
     parser.add_argument("--data-root", type=Path, help="Parent directory containing the exported repository ID")
     parser.add_argument("--base-config", help="Explicit installed parent config for reproducible comparisons")
     parser.add_argument(

@@ -13,8 +13,16 @@ DELIVERY_CONFIRM_S=0.3
 RELEASE_FORCE_THRESHOLD_N=0.05
 TRACKING_STRIDE=12
 
+EXTRA_ARGS=()
+RESULT_PREFIX=joint116-ee-flight
+if [[ $# -eq 3 && "$3" == "--wholebody" ]]; then
+    EXTRA_ARGS+=(--wholebody)
+    RESULT_PREFIX=wholebody116
+    set -- "$1" "$2"
+fi
+
 if [[ "$#" -ne 2 || ! "$1" =~ ^[1-9][0-9]*$ || -z "$2" || "$2" == -* ]]; then
-    printf 'Usage: bash %s NUM_ROLLOUTS EXPECTED_SERVER_CHECKPOINT\n' "$0" >&2
+    printf 'Usage: bash %s NUM_ROLLOUTS EXPECTED_SERVER_CHECKPOINT [--wholebody]\n' "$0" >&2
     printf '%s\n' 'Start with 3 diagnostic rollouts; use 30 after checking the results and video.' >&2
     exit 2
 fi
@@ -31,7 +39,7 @@ curl --noproxy '*' --fail --silent --show-error \
 printf '\n'
 
 mkdir -p results
-OUTPUT_DIR="$(mktemp -d "$REPO_ROOT/results/joint116-ee-flight-energy${NUM_ROLLOUTS}-XXXXXXXX")"
+OUTPUT_DIR="$(mktemp -d "$REPO_ROOT/results/${RESULT_PREFIX}-energy${NUM_ROLLOUTS}-XXXXXXXX")"
 printf '%s\n' "$OUTPUT_DIR" > results/latest_energy_eval_dir.txt
 exec > >(tee -a "$OUTPUT_DIR/launcher.log") 2>&1
 printf 'RESULT_DIR=%s\n' "$OUTPUT_DIR"
@@ -59,7 +67,7 @@ set +e
 python -u -m ambench_learn.policies.pi.eval \
     --task LemonHarvesting-Am-FAHexa-Abs-PID-Direct-v0 \
     --prompt "pick the yellow lemon and place it in the bin" \
-    --ee-only --flight-aware --battery \
+    --ee-only --flight-aware --battery "${EXTRA_ARGS[@]}" \
     --evaluation-protocol energy_budget \
     --battery-capacity-wh "$CAPACITY_WH" --battery-initial-soc "$INITIAL_SOC" \
     --delivery-confirm-s "$DELIVERY_CONFIRM_S" \

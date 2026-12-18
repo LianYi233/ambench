@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -219,3 +221,40 @@ def test_two_gpu_help_and_invalid_log_argument_do_not_start_training(command_rec
     assert result.returncode == 0
     assert len(records) == 1
     assert records[0]["args"] == ["scripts/flight_aware/run.py", "train", "--help"]
+
+
+def test_wholebody_two_gpu_and_checkpoint_isolation(command_recorder, tmp_path):
+    private = tmp_path / "repo/scripts/flight_aware"
+    private.mkdir(parents=True)
+    for script in ("wholebody.sh", "train_joint_2gpu.sh"):
+        shutil.copyfile(SCRIPTS / script, private / script)
+    result, records = invoke(private / "wholebody.sh", ["train", "/data", "/ckpt"], command_recorder)
+    assert result.returncode == 0, result.stderr
+    assert records[0]["args"] == [
+        "scripts/flight_aware/prepare_wholebody.py",
+        "--verify-only",
+        "--output",
+        "/data/am_bench/lemon_wholebody116",
+    ]
+    assert records[1]["command"] == "nvidia-smi"
+    assert len(records) == 5
+    for cmd, record in zip(("norm", "check", "train"), records[2:], strict=True):
+        args = record["args"]
+        assert record["gpus"] == "2,3"
+        assert args[args.index("scripts/flight_aware/run.py") + 1] == cmd
+        options = {a: b for a, b in itertools.pairwise(args) if a.startswith("--")}
+        assert options["--variant"] == "wholebody"
+        assert options["--dataset-id"] == "am_bench/lemon_wholebody116"
+        assert options["--exp-name"] == "wholebody116-2gpu-fullft-10000-seed0"
+        assert options["--assets-base-dir"] == "/ckpt/assets"
+        assert options["--checkpoint-base-dir"] == "/ckpt"
+        assert options["--steps"] == "10000"
+        assert options["--batch-size"] == "8"
+    assert "--nproc_per_node=2" in records[-1]["args"]
+
+
+def test_wholebody_bad_export_stops_before_gpu(command_recorder):
+    command_recorder[0]["JOINT_TEST_FAIL_SUBCOMMAND"] = "--verify-only"
+    result, records = invoke("wholebody.sh", ["train", "/data", "/ckpt"], command_recorder)
+    assert result.returncode == 7
+    assert len(records) == 1

@@ -62,6 +62,11 @@ parser.add_argument(
     help="Append measured UAV pose and velocities to the policy state.",
 )
 parser.add_argument(
+    "--wholebody",
+    action="store_true",
+    help="Use the 25D lemon policy and directly execute 12D base, arm and gripper targets.",
+)
+parser.add_argument(
     "--expected-checkpoint",
     type=str,
     default=None,
@@ -122,6 +127,13 @@ except ValueError as error:
     parser.error(str(error))
 if not args_cli.prompt:
     parser.error("--prompt is required.")
+if args_cli.wholebody:
+    if args_cli.task != "LemonHarvesting-Am-FAHexa-Abs-PID-Direct-v0":
+        parser.error("--wholebody requires LemonHarvesting-Am-FAHexa-Abs-PID-Direct-v0.")
+    if not (args_cli.ee_only and args_cli.flight_aware) or args_cli.force_aware:
+        parser.error("--wholebody requires --ee-only --flight-aware and does not use --force-aware.")
+    if args_cli.evaluation_protocol != "energy_budget":
+        parser.error("--wholebody requires --evaluation-protocol energy_budget with reset validation.")
 if args_cli.force_aware and os.environ.get("AMBENCH_GRIPPER_CONTACTS") != "1":
     parser.error("--force-aware requires AMBENCH_GRIPPER_CONTACTS=1.")
 if args_cli.n_action_steps < 1:
@@ -163,6 +175,7 @@ import ambench.tasks  # noqa: F401
 from ambench.evaluation import SuccessCriteriaTracker
 from ambench.recording import RecordVideo
 from ambench_learn.data.action_resampling import compute_stride
+from ambench_learn.data.action_semantics import BASE_JOINT_ABSOLUTE, BASE_JOINT_ABSOLUTE_DIM
 from ambench_learn.data.action_semantics import (
     resolve_eval_action_semantics as _resolve_eval_action_semantics,
 )
@@ -254,6 +267,7 @@ def _run_rollout_batch(
                             prompt=args.prompt,
                             force_aware=args.force_aware,
                             flight_aware=args.flight_aware,
+                            wholebody=args.wholebody,
                         )
                         if args.ee_only:
                             example.pop("am_bench/base_image", None)
@@ -425,7 +439,9 @@ def main() -> None:
         advertised = str(server_metadata.get("checkpoint", "")).rstrip("/")
         if advertised != args.expected_checkpoint.rstrip("/"):
             raise ValueError(f"Wrong policy checkpoint: {advertised!r}; expected {args.expected_checkpoint!r}")
-    validate_openpi_state_metadata(server_metadata, force_aware=args.force_aware, flight_aware=args.flight_aware)
+    validate_openpi_state_metadata(
+        server_metadata, force_aware=args.force_aware, flight_aware=args.flight_aware, wholebody=args.wholebody
+    )
     run_dir = resolve_eval_output_dir(policy="PI", task=args.task, output_dir=args.output_dir)
 
     scene_camera_cfg = (
@@ -441,6 +457,16 @@ def main() -> None:
         disturbance=args.disturbance,
         scene_camera_cfg=scene_camera_cfg,
     )
+    if args.wholebody:
+        from ambench.tasks.base.robot_profiles import FA_HEXA_BASE_JOINT_ABS_PID
+
+        # Keep the task, cameras, PID and reset distribution. The policy supplies
+        # the targets directly, so there is no IK solver to initialize or run.
+        control = FA_HEXA_BASE_JOINT_ABS_PID.control.replace(ik=None)
+        env_cfg.robot_profile = env_cfg.robot_profile.replace(control=control)
+        env_cfg.action_space = control.action_dim(len(env_cfg.robot_profile.robot.arm_joint_names))
+        if env_cfg.action_space != BASE_JOINT_ABSOLUTE_DIM:
+            raise ValueError("Whole-body control requires the four-joint FA-Hexa arm.")
     configure_battery(env_cfg, args)
     env_cfg.evaluation_protocol = args.evaluation_protocol
     if args.evaluation_protocol == "energy_budget":
@@ -453,6 +479,10 @@ def main() -> None:
     if args.policy_target_hz is not None:
         args.action_execution_stride = compute_stride(env_fps, int(args.policy_target_hz))
     action_semantics = _resolve_eval_action_semantics(env)
+    if args.wholebody and (
+        action_semantics != BASE_JOINT_ABSOLUTE or env.action_space.shape[-1] != BASE_JOINT_ABSOLUTE_DIM
+    ):
+        raise ValueError("Whole-body evaluation requires 12D absolute base and joint commands.")
     video_camera_names = validate_video_camera_names(env, args.video_camera_names) if args.save_video else []
 
     # Record the resolved policy and execution settings with the evaluation.
@@ -498,12 +528,14 @@ def main() -> None:
         requested_rollouts=args.num_rollouts,
         num_envs=args.num_envs,
         action_semantics=action_semantics,
+        action_representation=server_metadata.get("action_representation"),
         metadata={
             **build_common_eval_metadata(args, output_dir=run_dir),
             "Policy ID": args.policy_id,
             "Prompt": args.prompt,
             "Force-aware": args.force_aware,
             "Flight-aware": args.flight_aware,
+            "Whole-body": args.wholebody,
             "Battery model": battery_model,
             "Evaluation protocol": protocol_metadata,
             "Tracking sampling": {

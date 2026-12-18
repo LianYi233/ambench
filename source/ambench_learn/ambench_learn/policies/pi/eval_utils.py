@@ -15,6 +15,8 @@ from ambench.flight_state import (
     FLIGHT_STATE_DIM,
     FLIGHT_STATE_DIMS,
     FLIGHT_STATE_FRAME,
+    WHOLEBODY_ACTION_FIELDS,
+    WHOLEBODY_STATE_FIELDS,
     validate_flight_field,
 )
 from ambench.utils.camera_utils import get_camera_rgb
@@ -25,6 +27,8 @@ from ambench_learn.data.action_resampling import (
 )
 from ambench_learn.data.action_semantics import (
     BASE_JOINT_ABSOLUTE,
+    BASE_JOINT_ABSOLUTE_DIM,
+    BASE_JOINT_RELATIVE,
     EE_ABSOLUTE,
     canonicalize_absolute_action_quaternion_sign,
     canonicalize_action_quaternion_sign,
@@ -159,10 +163,14 @@ def build_openpi_example(
     prompt: str,
     force_aware: bool = False,
     flight_aware: bool = False,
+    wholebody: bool = False,
 ) -> dict:
     """Build an EE or BaseJoint OpenPI example from measured observations."""
     obs_i = raw_obs["policy"][env_index]
-    if flight_aware and action_semantics != EE_ABSOLUTE:
+    if wholebody:
+        if action_semantics != BASE_JOINT_ABSOLUTE or not flight_aware or force_aware:
+            raise ValueError("Whole-body policies require flight state and absolute base/joint execution.")
+    elif flight_aware and action_semantics != EE_ABSOLUTE:
         raise ValueError("The flight-aware input baseline requires the existing 8D EE absolute action interface.")
 
     # Prefer the measured policy observation, with live joint state as fallback.
@@ -186,7 +194,9 @@ def build_openpi_example(
             "am_bench/base_quat": _tensor_to_numpy(obs_i["base_quat"], shape=(4,)),
             "am_bench/arm_joint_pos": _tensor_to_numpy(obs_i["arm_joint_pos"], shape=(4,)),
         })
-    else:
+    if action_semantics != BASE_JOINT_ABSOLUTE or wholebody:
+        # Send the measured EE pose in environment axes. The shared server-side
+        # transform expresses it in the body frame identically to training.
         example.update({
             "am_bench/ee_pos": _tensor_to_numpy(obs_i["ee_pos"], shape=(3,)),
             "am_bench/ee_quat": _tensor_to_numpy(obs_i["ee_quat"], shape=(4,)),
@@ -209,13 +219,16 @@ def build_openpi_example(
             value = _tensor_to_numpy(obs_i[name], shape=(dimension,))
             example["am_bench/" + name] = validate_flight_field(name, value)
 
-    with contextlib.suppress(AttributeError, KeyError):
-        example["am_bench/base_image"] = prepare_rgb_image(get_camera_rgb(env.unwrapped, "base_camera", env_index))
+    if not wholebody:
+        with contextlib.suppress(AttributeError, KeyError):
+            example["am_bench/base_image"] = prepare_rgb_image(get_camera_rgb(env.unwrapped, "base_camera", env_index))
 
     return example
 
 
-def validate_openpi_state_metadata(metadata: dict, *, force_aware: bool = False, flight_aware: bool = False) -> None:
+def validate_openpi_state_metadata(
+    metadata: dict, *, force_aware: bool = False, flight_aware: bool = False, wholebody: bool = False
+) -> None:
     """Reject mismatched input modes before the first simulator action.
 
     Legacy EE/BaseJoint servers can omit state metadata when neither enriched
@@ -226,7 +239,23 @@ def validate_openpi_state_metadata(metadata: dict, *, force_aware: bool = False,
         advertised = metadata.get(name, False)
         if not isinstance(advertised, bool) or advertised != enabled:
             raise ValueError(f"Policy server {name}={advertised!r}, but evaluation requested {enabled}.")
-    if force_aware or flight_aware:
+    if wholebody:
+        if not flight_aware or force_aware:
+            raise ValueError("Whole-body evaluation requires flight state only, without force channels.")
+        required = {
+            "input_variant": "wholebody",
+            "state_dim": 25,
+            "physical_action_dim": BASE_JOINT_ABSOLUTE_DIM,
+            "action_representation": BASE_JOINT_RELATIVE,
+            "state_fields": list(WHOLEBODY_STATE_FIELDS),
+            "physical_action_fields": list(WHOLEBODY_ACTION_FIELDS),
+        }
+        for name, value in required.items():
+            if metadata.get(name) != value:
+                raise ValueError(f"Whole-body evaluation expected {name}={value!r}, got {metadata.get(name)!r}.")
+    elif metadata.get("input_variant") == "wholebody":
+        raise ValueError("The connected policy requires --wholebody.")
+    elif force_aware or flight_aware:
         expected = 8 + 2 * force_aware + FLIGHT_STATE_DIM * flight_aware
         if metadata.get("state_dim") != expected:
             raise ValueError(f"Expected policy state_dim={expected}, got {metadata.get('state_dim')!r}.")

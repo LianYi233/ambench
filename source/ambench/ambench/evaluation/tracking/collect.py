@@ -123,6 +123,12 @@ class TrackingCollector:
         return desired[0:3] - self._env_origin(), desired[3:7]
 
     def _desired_ee(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        # Direct base/joint control has no EE setpoint. Its pose command
+        # buffers contain the base target, which must not be compared to the EE.
+        profile = getattr(getattr(self.env_unwrapped, "cfg", None), "robot_profile", None)
+        action_mode = getattr(getattr(profile, "control", None), "action_mode", None)
+        if getattr(action_mode, "value", None) == "absolute_base_joints":
+            return None, None
         desired_pos = getattr(self.env_unwrapped, "ee_cmd_pos_w", None)
         desired_quat = getattr(self.env_unwrapped, "ee_cmd_quat_w", None)
         if desired_pos is None or desired_quat is None:
