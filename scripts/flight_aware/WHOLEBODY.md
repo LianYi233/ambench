@@ -37,6 +37,32 @@ python -u scripts/flight_aware/prepare_wholebody.py \
   --supplement-session /path/to/supplement-demo
 ```
 
+## 服务器较忙时，等待任意两张空闲卡
+
+适用于服务器已有 116 条已转换示范和匹配的归一化统计量，但上一次运行在保存权重前失败的情况。在服务器仓库根目录执行一次下面的命令。只选择获准使用的 GPU，若只允许使用 0、1 号卡，将最后一个参数改为 `0,1`。
+
+```bash
+bash scripts/flight_aware/wait_wholebody.sh /data/datasets/AMBench /data1/USER/chkpt/AMBench 0,1,2,3
+tail -F "$(cat logs/flight_aware/latest_wb116_wait.txt)"
+```
+
+服务器无法拉取代码时，也可以从含有新脚本的采集机仓库提交。两端仍要有匹配的 WholeBody 训练代码。
+
+```bash
+ssh USER@HOST 'cd ~/ambench && bash -s -- /data/datasets/AMBench /data1/USER/chkpt/AMBench 0,1,2,3' < scripts/flight_aware/wait_wholebody.sh
+```
+
+看到 `SUBMITTED=wb116_wait` 后可断开 SSH。服务器在 tmux 中先用 CPU 复核数据和统计量，通过后每 5 秒检查一次。每张候选卡需至少有 70 GiB 空闲显存、利用率不高于 5%，且没有可见计算进程。连续两次即时查询选中同一对卡后按 UUID 绑定，日志的 `[START]` 行会给出物理编号。轮询无法独占设备，其他用户仍有可能同时启动任务。
+
+这条命令会从预训练模型重新开始一次双卡训练，不修改已有模型。数据检查、训练或显存分配失败时停止并保留日志。若需取消等待，在 `[WAIT]` 阶段连接 `tmux attach -t wb116_wait` 并按 Ctrl+C。进入 `[START]` 后 Ctrl+C 会中断训练。
+
+每次提交使用独立的检查点根目录。后续在服务器执行以下命令可读出本次的路径，将它传给下文的 serve 和 eval 命令。
+
+```bash
+LOG=$(cat logs/flight_aware/latest_wb116_wait.txt)
+cat "$(dirname "$LOG")/checkpoint_root.txt"
+```
+
 ## 在服务器查看训练进度
 
 ```bash
