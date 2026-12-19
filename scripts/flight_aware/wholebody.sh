@@ -19,6 +19,8 @@ wb_usage() {
   bash scripts/flight_aware/wholebody.sh prepare
   bash scripts/flight_aware/wholebody.sh launch USER@HOST DATA_ROOT CHECKPOINT_ROOT [REMOTE_REPO]
   bash scripts/flight_aware/wholebody.sh eval N CHECKPOINT_ROOT
+  bash scripts/flight_aware/wholebody.sh compare-b CHECKPOINT_ROOT [USER@HOST]
+  bash scripts/flight_aware/wholebody.sh replay-b CAPTURE_DIR
 A100 (OpenPI Python)
   bash scripts/flight_aware/wholebody.sh train DATA_ROOT CHECKPOINT_ROOT [--resume]
   bash scripts/flight_aware/wholebody.sh serve CHECKPOINT_ROOT
@@ -68,6 +70,14 @@ case "${1:-help}" in
     eval)
         [[ $# -eq 3 ]] || { wb_usage; exit 2; }
         exec bash "$WB_DIR/reevaluate_energy.sh" "$2" "$3/$WB_CONFIG/$WB_EXP/10000" --wholebody
+        ;;
+    compare-b)
+        [[ $# -eq 2 || $# -eq 3 ]] || { wb_usage; exit 2; }
+        exec bash "$WB_DIR/wb_b.sh" run "${2%/}/$WB_CONFIG/$WB_EXP/10000" "${@:3}"
+        ;;
+    replay-b)
+        [[ $# -eq 2 ]] || { wb_usage; exit 2; }
+        exec bash "$WB_DIR/wb_b.sh" replay "$2"
         ;;
     launch)
         # Build from the verified 116 on the workstation. Send the commit as a
