@@ -9,6 +9,7 @@ import argparse
 import csv
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -122,7 +123,19 @@ def _check_start(env: Any, output: Path, scene: dict, state: dict, reference: di
             raise RuntimeError(f"Unmatched post-hold state: {key}")
 
 
-def _run(env: Any, app: Any, start: dict, commands: np.ndarray, tag: dict, writer: csv.DictWriter) -> dict:
+def _run(
+    env: Any,
+    app: Any,
+    start: dict,
+    commands: np.ndarray | Callable[[int, dict | None], np.ndarray],
+    tag: dict,
+    writer: csv.DictWriter,
+) -> dict:
+    """Use the same step checks and telemetry for a frozen trace or a live block provider.
+
+    At step zero the provider owns the validated reset observation. Later calls
+    receive the observation returned by the end of the previous block.
+    """
     import torch
 
     previous = start
@@ -130,9 +143,21 @@ def _run(env: Any, app: Any, start: dict, commands: np.ndarray, tag: dict, write
     power, dv = np.empty(STEPS), np.empty(STEPS)
     other_deltas = {key: np.empty(STEPS) for key in ("base_ang_vel", "arm_joint_vel", "ee_lin_vel")}
     tracking = np.empty(STEPS)
-    for i, action in enumerate(torch.as_tensor(commands, dtype=torch.float32, device=env.device)):
+    obs = None
+    end = 0
+    for i in range(STEPS):
         if not app.is_running() or app.is_exiting() or env.sim.is_stopped():
             raise RuntimeError("Simulation stopped during the pre-contact comparison.")
+        if i == end:
+            block = commands(i, obs) if callable(commands) else commands
+            if block.ndim != 2 or block.shape[1] != 12 or not 0 < len(block) <= STEPS - i:
+                raise ValueError(f"Invalid action block at step {i}: {block.shape}")
+            if not np.isfinite(block).all() or (not callable(commands) and len(block) != STEPS):
+                raise ValueError("Expected finite commands and a complete frozen trace")
+            offset, end = i, i + len(block)
+            actions = torch.as_tensor(block, dtype=torch.float32, device=env.device)
+        action = actions[i - offset]
+        command = block[i - offset]
         obs, _, terminated, truncated, info = env.step(action[None])
         diag = info["task_diagnostics"]
         if bool((terminated | truncated)[0]) or not bool(diag["pose_valid"][0]):
@@ -141,11 +166,11 @@ def _run(env: Any, app: Any, start: dict, commands: np.ndarray, tag: dict, write
         energy = float(info["battery"]["rotor_energy_j"][0])
         power[i] = (energy - previous_j) * HZ
         dv[i] = np.linalg.norm(state["base_lin_vel"] - previous["base_lin_vel"])
-        tracking[i] = np.linalg.norm(state["base_pos"] - commands[i, :3])
+        tracking[i] = np.linalg.norm(state["base_pos"] - command[:3])
         for key, delta in other_deltas.items():
             delta[i] = np.linalg.norm(state[key] - previous[key])
         previous, previous_j = state, energy
-        values = {"cmd": commands[i], **state}
+        values = {"cmd": command, **state}
         if not np.isfinite(power[i]) or power[i] < 0 or not np.isfinite(np.concatenate(list(values.values()))).all():
             raise RuntimeError(f"Invalid telemetry at step {i + 1}: {tag}")
         record = dict(tag, step=i + 1, time_s=(i + 1) / HZ, phase=i % STRIDE + 1, rotor_w=power[i], dv_m_s=dv[i])

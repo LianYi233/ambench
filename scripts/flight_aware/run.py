@@ -315,7 +315,7 @@ def train(cfg) -> None:
             dist.destroy_process_group()
 
 
-def serve(cfg, *, port: int, checkpoint: str | None, device: str, seed: int) -> None:
+def serve(cfg, *, port: int, checkpoint: str | None, device: str, seed: int, paired_noise: bool = False) -> None:
     """Serve with checkpoint-local statistics and an explicit observation schema."""
     import torch
     from flight_aware import validate_stats
@@ -341,6 +341,14 @@ def serve(cfg, *, port: int, checkpoint: str | None, device: str, seed: int) -> 
     torch.manual_seed(seed)
     policy = policy_config.create_trained_policy(cfg, ckpt, norm_stats=stats, pytorch_device=device)
     metadata = {**policy.metadata, "checkpoint": str(ckpt.resolve()), "serve_seed": seed}
+    if paired_noise:
+        from wb_c_noise import NOISE_SHAPE, PROTOCOL, PairedPolicy
+
+        if (cfg.model.action_horizon, cfg.model.action_dim) != NOISE_SHAPE:
+            raise ValueError(f"Expected noise shape {NOISE_SHAPE}")
+        policy = PairedPolicy(policy)
+        metadata["paired_noise_protocol"] = PROTOCOL
+        logging.info("WholeBody C paired inference enabled, shape=%s", NOISE_SHAPE)
     websocket_policy_server.WebsocketPolicyServer(
         policy=policy, host="127.0.0.1", port=port, metadata=metadata
     ).serve_forever()
@@ -368,7 +376,10 @@ def main() -> None:
     parser.add_argument("--checkpoint")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--serve-seed", type=int, default=2000)
+    parser.add_argument("--paired-noise", action="store_true", help="Require explicit paired noise for C0-C3")
     args = parser.parse_args()
+    if args.paired_noise and (args.command != "serve" or args.variant != "wholebody"):
+        parser.error("--paired-noise is only valid with serve --variant wholebody")
     logging.basicConfig(level=logging.INFO, force=True)
     runtime.DistributedLaunch.from_environment(os.environ).validate(
         args.command, args.batch_size, args.expected_world_size
@@ -401,7 +412,14 @@ def main() -> None:
     elif args.command == "train":
         train(cfg)
     else:
-        serve(cfg, port=args.port, checkpoint=args.checkpoint, device=args.device, seed=args.serve_seed)
+        serve(
+            cfg,
+            port=args.port,
+            checkpoint=args.checkpoint,
+            device=args.device,
+            seed=args.serve_seed,
+            paired_noise=args.paired_noise,
+        )
 
 
 if __name__ == "__main__":
