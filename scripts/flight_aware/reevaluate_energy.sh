@@ -13,11 +13,22 @@ DELIVERY_CONFIRM_S=0.3
 RELEASE_FORCE_THRESHOLD_N=0.05
 TRACKING_STRIDE=12
 
+D_OUTPUT=
 EXTRA_ARGS=()
 RESULT_PREFIX=joint116-ee-flight
 if [[ $# -eq 3 && "$3" == "--wholebody" ]]; then
     EXTRA_ARGS+=(--wholebody)
     RESULT_PREFIX=wholebody116
+    set -- "$1" "$2"
+elif [[ $# -eq 5 && $3 == --wholebody-d && $4 =~ ^D[012]$ && $5 == /* ]]; then
+    case "$1" in
+        5) SEED=2100 ;;
+        30) SEED=2200 ;;
+        *) exit 2 ;;
+    esac
+    SERVER_PORT=18006
+    D_OUTPUT="$5/$4"
+    EXTRA_ARGS+=(--wholebody --wholebody-d "$4")
     set -- "$1" "$2"
 fi
 
@@ -39,8 +50,14 @@ curl --noproxy '*' --fail --silent --show-error \
 printf '\n'
 
 mkdir -p results
-OUTPUT_DIR="$(mktemp -d "$REPO_ROOT/results/${RESULT_PREFIX}-energy${NUM_ROLLOUTS}-XXXXXXXX")"
-printf '%s\n' "$OUTPUT_DIR" > results/latest_energy_eval_dir.txt
+if [[ -n $D_OUTPUT ]]; then
+    OUTPUT_DIR=$D_OUTPUT
+    mkdir "$OUTPUT_DIR"
+    export PYTHONPATH="$PWD/scripts/flight_aware${PYTHONPATH:+:$PYTHONPATH}"
+else
+    OUTPUT_DIR="$(mktemp -d "$REPO_ROOT/results/${RESULT_PREFIX}-energy${NUM_ROLLOUTS}-XXXXXXXX")"
+    printf '%s\n' "$OUTPUT_DIR" > results/latest_energy_eval_dir.txt
+fi
 exec > >(tee -a "$OUTPUT_DIR/launcher.log") 2>&1
 printf 'RESULT_DIR=%s\n' "$OUTPUT_DIR"
 git rev-parse HEAD > "$OUTPUT_DIR/source_commit.txt"

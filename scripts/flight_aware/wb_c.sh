@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026, The AM-Bench Contributors.
 # SPDX-License-Identifier: Apache-2.0
-# Local 4090 launcher for the online WholeBody C comparison.
+# Shared 4090 service and tunnel checks for online C and full D comparisons.
 set -euo pipefail
 
 HEALTH_URL=http://127.0.0.1:18006/healthz
@@ -9,6 +9,13 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cpu
 export PYTHONFAULTHANDLER=1
 export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
 export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
+
+d_count=
+if [[ ${1:-} == --full-d ]]; then
+    [[ ${2:-} == 5 || ${2:-} == 30 ]] || exit 2
+    d_count=$2
+    shift 2
+fi
 
 if [[ $# -lt 1 || $# -gt 2 || $1 != /* || ( $# == 2 && ! $2 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$ ) ]]; then
     printf 'Usage: bash %s EXPECTED_FULL_CHECKPOINT [USER@HOST]\n' "$0" >&2
@@ -42,6 +49,9 @@ if ! healthy 2>/dev/null; then
 fi
 
 mkdir -p results
+if [[ -n $d_count ]]; then
+    exec bash scripts/flight_aware/wb_d.sh "$d_count" "$1"
+fi
 output=$(mktemp -d "$PWD/results/wb-c-XXXXXXXX")
 printf 'RESULT_DIR=%s\n' "$output"
 {

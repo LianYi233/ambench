@@ -67,6 +67,11 @@ parser.add_argument(
     help="Use the 25D lemon policy and directly execute 12D base, arm and gripper targets.",
 )
 parser.add_argument(
+    "--wholebody-d",
+    choices=("D0", "D1", "D2"),
+    help="Opt into full paired v2 evaluation via wholebody.sh compare-d.",
+)
+parser.add_argument(
     "--expected-checkpoint",
     type=str,
     default=None,
@@ -127,6 +132,16 @@ except ValueError as error:
     parser.error(str(error))
 if not args_cli.prompt:
     parser.error("--prompt is required.")
+if args_cli.wholebody_d and not (
+    args_cli.wholebody
+    and args_cli.expected_checkpoint
+    and args_cli.num_envs == 1
+    and args_cli.seed is not None
+    and args_cli.seed >= 0
+    and args_cli.n_action_steps == 25
+    and args_cli.policy_target_hz == 20
+):
+    parser.error("--wholebody-d needs one seeded WholeBody env, checkpoint, 25 targets and 20 Hz.")
 if args_cli.wholebody:
     if args_cli.task != "LemonHarvesting-Am-FAHexa-Abs-PID-Direct-v0":
         parser.error("--wholebody requires LemonHarvesting-Am-FAHexa-Abs-PID-Direct-v0.")
@@ -150,8 +165,13 @@ parsed_host = urlparse(args_cli.host if "://" in args_cli.host else f"//{args_cl
 socket_host = parsed_host.hostname or args_cli.host
 socket_port = parsed_host.port or args_cli.port
 try:
-    with socket.create_connection((socket_host, socket_port), timeout=args_cli.connect_timeout_s):
-        pass
+    with socket.create_connection((socket_host, socket_port), timeout=args_cli.connect_timeout_s) as probe:
+        if args_cli.wholebody_d:
+            # A bare TCP close would cause a misleading WebSocket handshake error in the server log.
+            probe.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            with probe.makefile("rb") as response:
+                if response.readline(256).split()[1:2] != [b"200"]:
+                    parser.error("D evaluation requires a healthy paired server.")
 except OSError as error:
     parser.error(f"Could not connect to OpenPI server at {socket_host}:{socket_port}: {error}")
 
@@ -186,6 +206,10 @@ from ambench_learn.policies.pi.eval_utils import (
     validate_openpi_state_metadata,
 )
 
+if args_cli.wholebody_d:
+    # Experiment modules are provided by the compare-d launcher only.
+    import wb_d
+
 # set numpy print options
 np.set_printoptions(precision=4, suppress=True, floatmode="fixed")
 
@@ -216,6 +240,9 @@ def _run_rollout_batch(
         raw_obs, _ = env.reset()
     else:
         raw_obs, _ = env.reset(seed=batch.seed)
+
+    # A fresh history after each admitted reset. Energy evaluation runs one env in D.
+    d_trial = wb_d.Trial(args.wholebody_d, batch.seed, raw_obs) if args.wholebody_d else None
 
     # AMBENCH_VIDEO_SUCCESS_LABEL
     video_episode_ids = list(env.episode_ids) if isinstance(env, RecordVideo) else None
@@ -271,7 +298,9 @@ def _run_rollout_batch(
                         )
                         if args.ee_only:
                             example.pop("am_bench/base_image", None)
-                        output = client.infer(example)
+                        output = (
+                            d_trial.infer(client, example, step) if d_trial is not None else client.infer(example)
+                        )
                         actions = np.asarray(output["actions"], dtype=np.float32).copy()
                         action_plans[env_index] = expand_policy_actions(
                             actions,
@@ -281,6 +310,8 @@ def _run_rollout_batch(
                             action_execution_stride=int(args.action_execution_stride),
                             env_index=env_index,
                         )
+                        if d_trial is not None:
+                            action_plans[env_index] = d_trial.apply(actions, action_plans[env_index])
                     action_row = action_plans[env_index].popleft()
                 action_rows.append(action_row.reshape(env.action_space.shape[-1]))
             actions_env = torch.stack(action_rows, dim=0).to(device=env.unwrapped.device, dtype=torch.float32)
@@ -330,6 +361,8 @@ def _run_rollout_batch(
                         task_success=bool(task_success),
                         battery_depleted=bool(battery_depleted),
                     )
+                    if d_trial is not None:
+                        d_trial.sample(raw_obs, latest_diagnostics[env_index], info["battery"])
                 if (
                     eval_run.tracking_enabled
                     and not episode_done
@@ -385,6 +418,8 @@ def _run_rollout_batch(
     for env_index in tracked_env_indices:
         rollout_idx = batch.start + env_index
         extra = success_criteria[env_index].to_record()
+        if d_trial is not None:
+            extra["wholebody_d"] = d_trial.summary()
         extra["completed"] = termination_reasons[env_index] not in (
             "app_stopped",
             "interrupted",
@@ -442,6 +477,8 @@ def main() -> None:
     validate_openpi_state_metadata(
         server_metadata, force_aware=args.force_aware, flight_aware=args.flight_aware, wholebody=args.wholebody
     )
+    if args.wholebody_d:
+        wb_d.validate_server(server_metadata, args.expected_checkpoint)
     run_dir = resolve_eval_output_dir(policy="PI", task=args.task, output_dir=args.output_dir)
 
     scene_camera_cfg = (
@@ -478,6 +515,8 @@ def main() -> None:
     args.action_execution_stride = 1
     if args.policy_target_hz is not None:
         args.action_execution_stride = compute_stride(env_fps, int(args.policy_target_hz))
+    if args.wholebody_d and (not np.isclose(env.dt, 1 / 120) or args.action_execution_stride != 6):
+        raise ValueError("WholeBody D requires a 120 Hz simulator and stride 6.")
     action_semantics = _resolve_eval_action_semantics(env)
     if args.wholebody and (
         action_semantics != BASE_JOINT_ABSOLUTE or env.action_space.shape[-1] != BASE_JOINT_ABSOLUTE_DIM
@@ -536,6 +575,11 @@ def main() -> None:
             "Force-aware": args.force_aware,
             "Flight-aware": args.flight_aware,
             "Whole-body": args.wholebody,
+            "WholeBody D": (
+                {"variant": args.wholebody_d, "controller": wb_d.CONTROLLERS[args.wholebody_d]}
+                if args.wholebody_d
+                else None
+            ),
             "Battery model": battery_model,
             "Evaluation protocol": protocol_metadata,
             "Tracking sampling": {
