@@ -9,6 +9,7 @@ import argparse
 import csv
 import math
 import re
+from collections.abc import Callable
 from pathlib import Path
 from statistics import fmean, median
 
@@ -16,7 +17,6 @@ import numpy as np
 import wb_c_noise as paired
 from prepare_joint_data import read_json, read_jsonl, require, write_json
 from summarize_energy_eval import format_number, summarize
-
 from wb_d import CONTROLLERS as VARIANTS
 
 SHARED = ("Task", "Prompt", "Eval overrides", "Seed", "Server metadata", "Battery model", "Evaluation protocol")
@@ -43,12 +43,7 @@ def _check_settings(meta: dict, variant: str) -> None:
     d, server = meta["WholeBody D"], meta["Server metadata"]
     require(d["variant"] == variant and d["controller"] == VARIANTS[variant], "Wrong D controller")
     require((meta["Seed"], meta["Requested rollouts"]) in ((2100, 5), (2200, 30)), "Unexpected seed set")
-    require(meta["Num envs"] == 1 and meta["Whole-body"] is True and not meta["Disturbance"], "Wrong environment")
-    require(meta["Prompt"] == "pick the yellow lemon and place it in the bin", "Unexpected prompt")
-    require(meta["Task"] == "LemonHarvesting-Am-FAHexa-Abs-PID-Direct-v0", "Unexpected task")
-    require(
-        meta["Eval overrides"] == dict(action_execution_stride=6, policy_target_hz=20, n_action_steps=25), "Wrong rates"
-    )
+    require(meta["Whole-body"] is True, "Wrong environment")
     require(
         server["checkpoint"]
         .rstrip("/")
@@ -59,6 +54,15 @@ def _check_settings(meta: dict, variant: str) -> None:
         and server["state_dim"] == 25
         and server["physical_action_dim"] == 12,
         "Unexpected model or noise protocol",
+    )
+
+
+def _check_protocol(meta: dict) -> None:
+    require(meta["Num envs"] == 1 and not meta["Disturbance"], "Wrong environment")
+    require(meta["Prompt"] == "pick the yellow lemon and place it in the bin", "Unexpected prompt")
+    require(meta["Task"] == "LemonHarvesting-Am-FAHexa-Abs-PID-Direct-v0", "Unexpected task")
+    require(
+        meta["Eval overrides"] == dict(action_execution_stride=6, policy_target_hz=20, n_action_steps=25), "Wrong rates"
     )
     p = meta["Evaluation protocol"]
     require(
@@ -72,8 +76,8 @@ def _check_settings(meta: dict, variant: str) -> None:
     )
 
 
-def _trial(row: dict, ref: dict, variant: str, seed: int) -> dict:
-    log, battery, terminal = row["wholebody_d"], row["battery"], row["terminal_task_diagnostics"]
+def _trial(row: dict, log: dict, ref: dict, variant: str, seed: int) -> dict:
+    battery, terminal = row["battery"], row["terminal_task_diagnostics"]
     steps, success = row["executed_steps"], row["success"]
     require(log["seed"] == seed and log["variant"] == variant, f"Unpaired {variant} seed {seed}")
     require(type(steps) is int and steps > 0 and row["completed"] is True, "Incomplete episode")
@@ -91,9 +95,6 @@ def _trial(row: dict, ref: dict, variant: str, seed: int) -> dict:
     # A successful trial can be shorter than its pair. Compare each call to its own deterministic key.
     expected = [paired.digest(paired.draw_noise(seed, i)) for i in range(n)]
     require(log["noise_sha256"] == expected, f"Noise mismatch in {variant} seed {seed}")
-    corrections = log["first_xyz_correction_mm"]
-    require(len(corrections) == n and all(math.isfinite(x) and x >= 0 for x in corrections), "Invalid corrections")
-    require(corrections[0] == 0 and (variant == "D2" or not any(corrections)), "Unexpected blend")
     pickup = terminal["pickup_verified"]
     require(pickup is (log["first_pickup_s"] is not None), "Pickup evidence mismatch")
     contact_s, pickup_s = log["first_contact_s"], log["first_pickup_s"]
@@ -136,22 +137,37 @@ def _trial(row: dict, ref: dict, variant: str, seed: int) -> dict:
         score=100 * battery["energy_score"],
         paired_image_equal=_check_start(log, ref),
         requests=n,
-        max_first_xyz_correction_mm=max(corrections),
         **milestones,
         **motion,
     )
 
 
-def report(root: Path) -> None:
-    """Require all three groups and verify the pairing before publishing any statistics."""
-    results, reference, layouts, starts, rows = {}, {}, {}, {}, []
-    for variant in VARIANTS:
+def _correction_fields(row: dict) -> dict:
+    log = row["wholebody_d"]
+    variant, n = log["variant"], len(log["noise_sha256"])
+    corrections = log["first_xyz_correction_mm"]
+    require(len(corrections) == n and all(math.isfinite(x) and x >= 0 for x in corrections), "Invalid corrections")
+    require(corrections[0] == 0 and (variant == "D2" or not any(corrections)), "Unexpected blend")
+    return {"max_first_xyz_correction_mm": max(corrections)}
+
+
+def audit_groups(
+    root: Path,
+    variants: dict,
+    log_key: str,
+    check_settings: Callable[[dict, str], None],
+    trial_fields: Callable[[dict], dict],
+) -> tuple[dict, dict[str, list[dict]]]:
+    """Pair each variant with the same starts, layouts, v2 protocol and inference draws."""
+    groups, reference, layouts, starts = {}, {}, {}, {}
+    for variant in variants:
         path = root / variant
         message, ok = summarize(path)
         require(ok, message)
         data = read_json(path / "eval_summary.json")
         meta = data["metadata"]
-        _check_settings(meta, variant)
+        _check_protocol(meta)
+        check_settings(meta, variant)
         commit = (path / "source_commit.txt").read_text().strip()
         shared = {k: meta[k] for k in SHARED}
         shared["commit"] = commit
@@ -174,12 +190,21 @@ def report(root: Path) -> None:
                 and np.allclose(layout, ref, atol=1e-5, rtol=0),
                 "Layout mismatch",
             )
-        trials = [
-            _trial(r, starts.setdefault(seed + i, r["wholebody_d"]), variant, seed + i) for i, r in enumerate(records)
-        ]
-        if variant == "D0":
-            baseline = trials
-        rows.extend(trials)
+        groups[variant] = []
+        for i, row in enumerate(records):
+            log = row[log_key]
+            trial = _trial(row, log, starts.setdefault(seed + i, log), variant, seed + i)
+            groups[variant].append({**trial, **trial_fields(row)})
+    return reference, groups
+
+
+def summarize_groups(groups: dict[str, list[dict]]) -> dict:
+    """Use all attempts in energy per success, including depleted trials."""
+    control = next(iter(groups))
+    baseline = groups[control]
+    count = len(baseline)
+    results = {}
+    for variant, trials in groups.items():
         successes = [t for t in trials if t["success"]]
         motion = {}
         for k in MOTION:
@@ -192,17 +217,27 @@ def report(root: Path) -> None:
             mean_success_s=fmean(t["elapsed_s"] for t in successes) if successes else None,
             energy_per_success_j=sum(t["energy_used_j"] for t in trials) / len(successes) if successes else None,
             initial_image_differences=sum(not t["paired_image_equal"] for t in trials),
-            wins_vs_D0=[t["seed"] for t, b in zip(trials, baseline) if t["success"] and not b["success"]],
-            losses_vs_D0=[t["seed"] for t, b in zip(trials, baseline) if not t["success"] and b["success"]],
             **motion,
         )
+        for key, prefix in (("success", ""), ("pickup", "pickup_")):
+            pairs = [(t["seed"], t[key], b[key]) for t, b in zip(trials, baseline, strict=True)]
+            results[variant][f"{prefix}wins_vs_{control}"] = [seed for seed, t, b in pairs if t and not b]
+            results[variant][f"{prefix}losses_vs_{control}"] = [seed for seed, t, b in pairs if b and not t]
+    return results
+
+
+def publish(root: Path, reference: dict, groups: dict[str, list[dict]], results: dict) -> None:
+    """Write common paired outcomes after every run has passed its audit."""
+    control = next(iter(groups))
+    count = len(groups[control])
+    rows = [trial for trials in groups.values() for trial in trials]
     write_json(root / "comparison.json", dict(settings=reference, trials_per_variant=count, results=results))
     with (root / "comparison.csv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
     print(
-        "组别 | 抓持率 | 成功率 | 能耗评分 /100 | 成功耗时 s | 每成功一次总能耗 J | 机体 Δv | 末端 Δv | 关节 Δω | 对 D0 新增/失去成功"
+        f"组别 | 抓持率 | 成功率 | 能耗评分 /100 | 成功耗时 s | 每成功一次总能耗 J | 机体 Δv | 末端 Δv | 关节 Δω | 对 {control} 新增/失去成功"
     )
     for v, r in results.items():
         rates = [f"{r[k]}/{count} ({r[k]/count:.1%})" for k in ("pickups", "successes")]
@@ -210,10 +245,17 @@ def report(root: Path) -> None:
             format_number(r[k], digits=4 if k == MOTION[-1] else 2)
             for k in ("mean_score", "mean_success_s", "energy_per_success_j", *MOTION)
         ]
-        print(" | ".join([v, *rates, *values, f"{len(r['wins_vs_D0'])}/{len(r['losses_vs_D0'])}"]))
+        changes = [len(r[f"{key}_vs_{control}"]) for key in ("wins", "losses")]
+        print(" | ".join([v, *rates, *values, f"{changes[0]}/{changes[1]}"]))
     print("运动量取非终止步的逐回合 P95 后取中位数，单位为 mm/s 和 rad/s。NA 表示不可用。")
-    print("首帧图像哈希与 D0 不同的场景数", {v: r["initial_image_differences"] for v, r in results.items()})
-    print(f"WB_D_OK={len(rows)}")
+    print(f"首帧图像哈希与 {control} 不同的场景数", {v: r["initial_image_differences"] for v, r in results.items()})
+
+
+def report(root: Path) -> None:
+    """Require all three groups and verify the pairing before publishing any statistics."""
+    reference, groups = audit_groups(root, VARIANTS, "wholebody_d", _check_settings, _correction_fields)
+    publish(root, reference, groups, summarize_groups(groups))
+    print(f"WB_D_OK={sum(map(len, groups.values()))}")
 
 
 if __name__ == "__main__":

@@ -373,6 +373,11 @@ class PyrokiIKController:
         return joint_angles, base_pos, base_quat
 
     @property
+    def failure_count(self) -> int:
+        """Number of IK failures that returned the previous configuration."""
+        return self._ik_failure_count
+
+    @property
     def num_joints(self) -> int:
         """Get the number of actuated joints."""
         return self.robot.joints.num_actuated_joints

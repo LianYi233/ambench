@@ -72,6 +72,11 @@ parser.add_argument(
     help="Opt into full paired v2 evaluation via wholebody.sh compare-d.",
 )
 parser.add_argument(
+    "--ik-w",
+    choices=("W0", "W1", "W2", "W3", "W4"),
+    help="Paired EE-Flight IK weight comparison via scripts/flight_aware/ik_w.sh.",
+)
+parser.add_argument(
     "--expected-checkpoint",
     type=str,
     default=None,
@@ -132,6 +137,22 @@ except ValueError as error:
     parser.error(str(error))
 if not args_cli.prompt:
     parser.error("--prompt is required.")
+if args_cli.ik_w and not (
+    not args_cli.wholebody
+    and not args_cli.wholebody_d
+    and args_cli.task == "LemonHarvesting-Am-FAHexa-Abs-PID-Direct-v0"
+    and args_cli.ee_only
+    and args_cli.flight_aware
+    and not args_cli.force_aware
+    and args_cli.evaluation_protocol == "energy_budget"
+    and args_cli.expected_checkpoint
+    and args_cli.num_envs == 1
+    and (args_cli.seed, args_cli.num_rollouts) in ((2290, 1), (2300, 5), (2400, 30))
+    and not args_cli.disturbance
+    and args_cli.n_action_steps == 25
+    and args_cli.policy_target_hz == 20
+):
+    parser.error("--ik-w requires the paired EE-Flight energy protocol. Use ik_w.sh compare.")
 if args_cli.wholebody_d and not (
     args_cli.wholebody
     and args_cli.expected_checkpoint
@@ -166,12 +187,12 @@ socket_host = parsed_host.hostname or args_cli.host
 socket_port = parsed_host.port or args_cli.port
 try:
     with socket.create_connection((socket_host, socket_port), timeout=args_cli.connect_timeout_s) as probe:
-        if args_cli.wholebody_d:
+        if args_cli.wholebody_d or args_cli.ik_w:
             # A bare TCP close would cause a misleading WebSocket handshake error in the server log.
             probe.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             with probe.makefile("rb") as response:
                 if response.readline(256).split()[1:2] != [b"200"]:
-                    parser.error("D evaluation requires a healthy paired server.")
+                    parser.error("This comparison requires a healthy paired server.")
 except OSError as error:
     parser.error(f"Could not connect to OpenPI server at {socket_host}:{socket_port}: {error}")
 
@@ -209,6 +230,8 @@ from ambench_learn.policies.pi.eval_utils import (
 if args_cli.wholebody_d:
     # Experiment modules are provided by the compare-d launcher only.
     import wb_d
+if args_cli.ik_w:
+    import ik_w
 
 # set numpy print options
 np.set_printoptions(precision=4, suppress=True, floatmode="fixed")
@@ -241,8 +264,15 @@ def _run_rollout_batch(
     else:
         raw_obs, _ = env.reset(seed=batch.seed)
 
-    # A fresh history after each admitted reset. Energy evaluation runs one env in D.
+    # Begin paired motion and IK logging only after the neutral initialization check.
     d_trial = wb_d.Trial(args.wholebody_d, batch.seed, raw_obs) if args.wholebody_d else None
+
+    w_trial = (
+        ik_w.Trial(args.ik_w, batch.seed, raw_obs, env.unwrapped, task_diagnostics_log.path.parent)
+        if args.ik_w
+        else None
+    )
+    paired_trial = w_trial or d_trial
 
     # AMBENCH_VIDEO_SUCCESS_LABEL
     video_episode_ids = list(env.episode_ids) if isinstance(env, RecordVideo) else None
@@ -299,7 +329,9 @@ def _run_rollout_batch(
                         if args.ee_only:
                             example.pop("am_bench/base_image", None)
                         output = (
-                            d_trial.infer(client, example, step) if d_trial is not None else client.infer(example)
+                            paired_trial.infer(client, example, step)
+                            if paired_trial is not None
+                            else client.infer(example)
                         )
                         actions = np.asarray(output["actions"], dtype=np.float32).copy()
                         action_plans[env_index] = expand_policy_actions(
@@ -331,7 +363,9 @@ def _run_rollout_batch(
             if all(done):
                 break
 
-            raw_obs, reward, terminated, truncated, info = env.step(actions_env)
+            raw_obs, reward, terminated, truncated, info = (
+                w_trial.step(env, actions_env, raw_obs, step) if w_trial is not None else env.step(actions_env)
+            )
             stepped_env_indices = [env_index for env_index in tracked_env_indices if not done[env_index]]
             if energy_log is not None:
                 for env_index in stepped_env_indices:
@@ -361,8 +395,8 @@ def _run_rollout_batch(
                         task_success=bool(task_success),
                         battery_depleted=bool(battery_depleted),
                     )
-                    if d_trial is not None:
-                        d_trial.sample(raw_obs, latest_diagnostics[env_index], info["battery"])
+                    if paired_trial is not None:
+                        paired_trial.sample(raw_obs, latest_diagnostics[env_index], info["battery"])
                 if (
                     eval_run.tracking_enabled
                     and not episode_done
@@ -420,6 +454,8 @@ def _run_rollout_batch(
         extra = success_criteria[env_index].to_record()
         if d_trial is not None:
             extra["wholebody_d"] = d_trial.summary()
+        if w_trial is not None:
+            extra["ik_w"] = w_trial.summary()
         extra["completed"] = termination_reasons[env_index] not in (
             "app_stopped",
             "interrupted",
@@ -479,6 +515,8 @@ def main() -> None:
     )
     if args.wholebody_d:
         wb_d.validate_server(server_metadata, args.expected_checkpoint)
+    if args.ik_w:
+        ik_w.validate_server(server_metadata, args.expected_checkpoint)
     run_dir = resolve_eval_output_dir(policy="PI", task=args.task, output_dir=args.output_dir)
 
     scene_camera_cfg = (
@@ -515,8 +553,8 @@ def main() -> None:
     args.action_execution_stride = 1
     if args.policy_target_hz is not None:
         args.action_execution_stride = compute_stride(env_fps, int(args.policy_target_hz))
-    if args.wholebody_d and (not np.isclose(env.dt, 1 / 120) or args.action_execution_stride != 6):
-        raise ValueError("WholeBody D requires a 120 Hz simulator and stride 6.")
+    if (args.wholebody_d or args.ik_w) and (not np.isclose(env.dt, 1 / 120) or args.action_execution_stride != 6):
+        raise ValueError("Paired comparisons require a 120 Hz simulator and stride 6.")
     action_semantics = _resolve_eval_action_semantics(env)
     if args.wholebody and (
         action_semantics != BASE_JOINT_ABSOLUTE or env.action_space.shape[-1] != BASE_JOINT_ABSOLUTE_DIM
@@ -580,6 +618,7 @@ def main() -> None:
                 if args.wholebody_d
                 else None
             ),
+            **({"IK W": {"variant": args.ik_w, "rule": ik_w.RULES[args.ik_w]}} if args.ik_w else {}),
             "Battery model": battery_model,
             "Evaluation protocol": protocol_metadata,
             "Tracking sampling": {

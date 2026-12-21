@@ -13,7 +13,7 @@ DELIVERY_CONFIRM_S=0.3
 RELEASE_FORCE_THRESHOLD_N=0.05
 TRACKING_STRIDE=12
 
-D_OUTPUT=
+PAIRED_OUTPUT=
 EXTRA_ARGS=()
 RESULT_PREFIX=joint116-ee-flight
 if [[ $# -eq 3 && "$3" == "--wholebody" ]]; then
@@ -27,8 +27,19 @@ elif [[ $# -eq 5 && $3 == --wholebody-d && $4 =~ ^D[012]$ && $5 == /* ]]; then
         *) exit 2 ;;
     esac
     SERVER_PORT=18006
-    D_OUTPUT="$5/$4"
+    PAIRED_OUTPUT="$5/$4"
     EXTRA_ARGS+=(--wholebody --wholebody-d "$4")
+    set -- "$1" "$2"
+elif [[ $# -eq 5 && $3 == --ik-w && $4 =~ ^W[0-4]$ && $5 == /* ]]; then
+    case "$1" in
+        1) SEED=2290 ;;
+        5) SEED=2300 ;;
+        30) SEED=2400 ;;
+        *) exit 2 ;;
+    esac
+    SERVER_PORT=18007
+    PAIRED_OUTPUT="$5/$4"
+    EXTRA_ARGS+=(--ik-w "$4")
     set -- "$1" "$2"
 fi
 
@@ -50,8 +61,8 @@ curl --noproxy '*' --fail --silent --show-error \
 printf '\n'
 
 mkdir -p results
-if [[ -n $D_OUTPUT ]]; then
-    OUTPUT_DIR=$D_OUTPUT
+if [[ -n $PAIRED_OUTPUT ]]; then
+    OUTPUT_DIR=$PAIRED_OUTPUT
     mkdir "$OUTPUT_DIR"
     export PYTHONPATH="$PWD/scripts/flight_aware${PYTHONPATH:+:$PYTHONPATH}"
 else

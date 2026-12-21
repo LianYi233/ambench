@@ -348,7 +348,7 @@ def serve(cfg, *, port: int, checkpoint: str | None, device: str, seed: int, pai
             raise ValueError(f"Expected noise shape {NOISE_SHAPE}")
         policy = PairedPolicy(policy)
         metadata["paired_noise_protocol"] = PROTOCOL
-        logging.info("WholeBody C paired inference enabled, shape=%s", NOISE_SHAPE)
+        logging.info("Paired inference enabled for %s, shape=%s", cfg.policy_metadata["input_variant"], NOISE_SHAPE)
     websocket_policy_server.WebsocketPolicyServer(
         policy=policy, host="127.0.0.1", port=port, metadata=metadata
     ).serve_forever()
@@ -376,10 +376,12 @@ def main() -> None:
     parser.add_argument("--checkpoint")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--serve-seed", type=int, default=2000)
-    parser.add_argument("--paired-noise", action="store_true", help="Require explicit paired noise for C0-C3")
+    parser.add_argument(
+        "--paired-noise", action="store_true", help="Require explicit paired noise for C, D or W trials"
+    )
     args = parser.parse_args()
-    if args.paired_noise and (args.command != "serve" or args.variant != "wholebody"):
-        parser.error("--paired-noise is only valid with serve --variant wholebody")
+    if args.paired_noise and (args.command != "serve" or args.variant not in ("wholebody", "ee-flight")):
+        parser.error("--paired-noise is only valid with serve --variant wholebody or ee-flight")
     logging.basicConfig(level=logging.INFO, force=True)
     runtime.DistributedLaunch.from_environment(os.environ).validate(
         args.command, args.batch_size, args.expected_world_size

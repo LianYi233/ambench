@@ -25,16 +25,14 @@ def validate_server(metadata: dict, expected_checkpoint: str) -> None:
     require(metadata.get("paired_noise_protocol") == paired.PROTOCOL, "Expected the serve-c paired service on 8006")
 
 
-class Trial:
+class PairedTrial:
     """Hold only this rollout's previous plan, motion statistics and request audit."""
 
     def __init__(self, variant: str, seed: int, initial_obs: dict):
         self.variant = variant
         self.seed = seed
         self.motion = Motion(initial_obs)
-        self.previous: np.ndarray | None = None
         self.noise: list[str] = []
-        self.corrections: list[float] = []
         self.initial_state: dict[str, list] = {}
         self.first_image = ""
         self.events: dict[str, dict[str, float]] = {}
@@ -57,22 +55,6 @@ class Trial:
         self.noise.append(expected)
         return result
 
-    def apply(self, actions: np.ndarray, original: deque) -> deque:
-        """Apply the C controller after canonical action expansion and before env.step."""
-        import torch
-
-        require(actions.shape == (50, 12) and np.isfinite(actions).all(), "Invalid 50 x 12 predictions")
-        require((np.linalg.norm(actions[:, 3:7], axis=1) > 1e-6).all(), "Invalid policy quaternion")
-        linear = torch.stack(list(original))
-        ref = linear.detach().cpu().numpy()
-        block = make_block(CONTROLLERS[self.variant], actions, ref, self.previous)
-        require(np.isfinite(block).all() and np.array_equal(block[:, 3:], ref[:, 3:]), "Invalid execution block")
-        self.corrections.append(float(np.linalg.norm(block[STRIDE - 1, :3] - actions[0, :3]) * 1000))
-        self.previous = actions.copy()
-        if self.variant == "D0":
-            return original
-        return deque(torch.from_numpy(block).to(device=linear.device).unbind())
-
     def sample(self, obs: dict, diagnostics: dict, battery: dict) -> None:
         """Save matched milestones from pre-reset energy even if the trial later depletes."""
         self.motion.sample(obs, diagnostics)
@@ -93,7 +75,34 @@ class Trial:
             "initial_state": self.initial_state,
             "image_sha256": self.first_image,
             "noise_sha256": self.noise,
-            "first_xyz_correction_mm": self.corrections,
             "milestones": self.events,
             **self.motion.summary(),
         }
+
+
+class Trial(PairedTrial):
+    """Apply the WholeBody D interpolation treatments on a paired rollout."""
+
+    def __init__(self, variant: str, seed: int, initial_obs: dict):
+        super().__init__(variant, seed, initial_obs)
+        self.previous: np.ndarray | None = None
+        self.corrections: list[float] = []
+
+    def summary(self) -> dict:
+        return {**super().summary(), "first_xyz_correction_mm": self.corrections}
+
+    def apply(self, actions: np.ndarray, original: deque) -> deque:
+        """Apply the C controller after canonical action expansion and before env.step."""
+        import torch
+
+        require(actions.shape == (50, 12) and np.isfinite(actions).all(), "Invalid 50 x 12 predictions")
+        require((np.linalg.norm(actions[:, 3:7], axis=1) > 1e-6).all(), "Invalid policy quaternion")
+        linear = torch.stack(list(original))
+        ref = linear.detach().cpu().numpy()
+        block = make_block(CONTROLLERS[self.variant], actions, ref, self.previous)
+        require(np.isfinite(block).all() and np.array_equal(block[:, 3:], ref[:, 3:]), "Invalid execution block")
+        self.corrections.append(float(np.linalg.norm(block[STRIDE - 1, :3] - actions[0, :3]) * 1000))
+        self.previous = actions.copy()
+        if self.variant == "D0":
+            return original
+        return deque(torch.from_numpy(block).to(device=linear.device).unbind())
