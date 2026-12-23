@@ -74,6 +74,7 @@ def summarize(output_dir: Path) -> tuple[str, bool]:
     protocol = metadata.get("Evaluation protocol", {})
     if protocol.get("name") != "energy_budget":
         raise ValueError("此目录不是新的 energy_budget 评测；不要混用旧协议结果。")
+    controlled = protocol.get("success") == "controlled_delivery_v3"
     pickup_required = protocol.get("grasp_history_requirement") is True
     energy_path = output_dir / "energy_summary.json"
     energy = json.loads(energy_path.read_text(encoding="utf-8")) if energy_path.exists() else {}
@@ -99,8 +100,16 @@ def summarize(output_dir: Path) -> tuple[str, bool]:
         expected_score = fraction if row.get("success") else 0.0
         if score is None or expected_score is None or not math.isclose(score, expected_score, abs_tol=1e-7):
             issues.append(f"回合 {row['rollout_idx']} 的能耗评分缺失或不一致。")
+        evidence = row.get("terminal_task_diagnostics") or {}
+        if controlled:
+            delivered = (row.get("controlled_delivery") or {}).get("controlled")
+            if (
+                type(delivered) is not bool
+                or evidence.get("controlled_delivery_confirmed") is not delivered
+                or row.get("success") is not (delivered and not battery.get("depleted"))
+            ):
+                issues.append(f"回合 {row['rollout_idx']} 的受控投放判据与终止记录不符。")
         if row.get("success"):
-            evidence = row.get("terminal_task_diagnostics") or {}
             if not all(
                 evidence.get(key)
                 for key in ("terminal", "task_success", "lemon_in_bin", "lemon_released", "delivery_confirmed")
@@ -117,9 +126,13 @@ def summarize(output_dir: Path) -> tuple[str, bool]:
         f"评测状态：{payload.get('status')}；启动器退出码：{exit_code if exit_code is not None else 'NA'}",
         f"模型：{metadata.get('Server metadata', {}).get('checkpoint', 'NA')}",
         (
-            "协议 v2  先确认共同移动和盒外双指抓持，再连续确认入盒与分离。"
-            if pickup_required
-            else "旧协议  只确认入盒与分离，未要求抓取证据。"
+            "协议 v3  验证持续抓持、盒口附近主动松爪和实际张开，再连续确认入盒与分离。"
+            if controlled
+            else (
+                "协议 v2  先确认共同移动和盒外双指抓持，再连续确认入盒与分离。"
+                if pickup_required
+                else "旧协议  只确认入盒与分离，未要求抓取证据。"
+            )
         ),
         f"请求回合：{expected}；完成回合：{len(complete)}；中断回合：{len(rows) - len(complete)}",
         (
@@ -134,6 +147,8 @@ def summarize(output_dir: Path) -> tuple[str, bool]:
         "",
         "ID | 成功 | 结束原因 | 仿真秒 | 能耗Wh | 剩余电量% | 评分/100 | 抓取证据 | 盒内 | 已分离 | 确认秒",
     ]
+    if controlled:
+        lines[-1] += " | 受控投放 | 判定原因"
     if "initialization_check" in protocol:
         lines.insert(4, check_initializations(output_dir, metadata, rows, issues))
     for row in rows:
@@ -152,6 +167,9 @@ def summarize(output_dir: Path) -> tuple[str, bool]:
             yes_no(evidence.get("lemon_released")),
             format_number(evidence.get("delivery_confirm_elapsed_s")),
         ]
+        if controlled:
+            delivery = row.get("controlled_delivery") or {}
+            values.extend([yes_no(delivery.get("controlled")), delivery.get("reason", "NA")])
         lines.append(" | ".join(values))
     lines.extend([
         "",

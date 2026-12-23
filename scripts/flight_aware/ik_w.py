@@ -13,6 +13,8 @@ from typing import Any
 
 import numpy as np
 import wb_c_noise as paired
+from controlled_delivery import PROTOCOL as PROTOCOL
+from controlled_delivery import SAMPLE_FIELDS, ControlledDelivery
 from prepare_joint_data import require
 from wb_b_plans import CHUNK, HZ, STRIDE
 from wb_d import PairedTrial
@@ -110,7 +112,7 @@ def _pose(state: dict) -> np.ndarray:
 class Trial(PairedTrial):
     """One admitted rollout. Never expose fruit pose, contacts or success flags to the allocator."""
 
-    def __init__(self, variant: str, seed: int, obs: dict, env: Any, output: Path):
+    def __init__(self, variant: str, seed: int, obs: dict, env: Any, output: Path, *, controlled: bool = False):
         super().__init__(variant, seed, obs)
         require(variant in RULES and env.num_envs == 1, "W requires a single FA-Hexa environment")
         self.ik = env.control_pipeline.ik_controller
@@ -142,10 +144,13 @@ class Trial(PairedTrial):
         self.prefix = np.zeros(2)
         self.trace_path = output / "ik_weights.csv"
         self.trace: list[dict] = []
+        self.delivery = ControlledDelivery() if controlled else None
 
     def infer(self, client: Any, example: dict, step: int) -> dict:
         """Audit the extra arm observation without changing the policy's 21D input."""
         result = super().infer(client, example, step)
+        if self.delivery is not None and step == 0:
+            np.save(self.trace_path.parent / "initial_ee.npy", example["am_bench/ee_image"], allow_pickle=False)
         self.initial_state["arm_joint_pos"] = self.initial_joints
         actions = np.asarray(result["actions"], dtype=np.float32)
         require(actions.shape == (50, 8) and np.isfinite(actions).all(), "Expected finite 50 x 8 EE actions")
@@ -178,6 +183,21 @@ class Trial(PairedTrial):
         base, joint = smoothness(self.r)
         original = self.ik.config
         failures = self.ik.failure_count
+        delivery = self.delivery
+        if delivery is not None:
+            task = env.unwrapped
+            require(not hasattr(task, "controlled_delivery_check"), "Unexpected nested delivery check")
+            # The command after plan interpolation and actuator saturation. Do
+            # not infer a release from an unused future target in the chunk.
+            grip = commands[:, -1].clip(-1.0, 1.0)
+
+            def check(diagnostics: dict) -> bool:
+                diagnostics["gripper_command"] = grip
+                row = {key: diagnostics[key][0].tolist() for key in SAMPLE_FIELDS}
+                row.update(timestep=step + 1, time_s=(step + 1) / HZ)
+                return delivery.update(row, row["gripper_command"])
+
+            task.controlled_delivery_check = check
         try:
             if self.variant != "W0":
                 weights = {**original.cost_weights, BASE: base, ARM: joint}
@@ -185,6 +205,12 @@ class Trial(PairedTrial):
             result = env.step(commands)
         finally:
             self.ik.config = original
+            if delivery is not None:
+                del task.controlled_delivery_check
+        if delivery is not None:
+            require(
+                delivery.step == step + 1, "Missing pre-reset delivery sample. Check the Isaac environment install."
+            )
         require(self.ik.failure_count == failures, "IK solver fell back to a stale target during W evaluation")
         if step % STRIDE == 0:
             self.trace.append(

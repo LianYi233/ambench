@@ -30,6 +30,12 @@ elif [[ $# -eq 5 && $3 == --wholebody-d && $4 =~ ^D[012]$ && $5 == /* ]]; then
     PAIRED_OUTPUT="$5/$4"
     EXTRA_ARGS+=(--wholebody --wholebody-d "$4")
     set -- "$1" "$2"
+elif [[ $# -eq 6 && $1 == 1 && $3 == --ik-w-v3 && $4 =~ ^W[0-4]$ && $5 == /* && $6 =~ ^(2290|230[0-4]|24[0-2][0-9])$ ]]; then
+    SEED=$6
+    SERVER_PORT=18007
+    PAIRED_OUTPUT="$5"
+    EXTRA_ARGS+=(--ik-w "$4" --controlled-delivery)
+    set -- "$1" "$2"
 elif [[ $# -eq 5 && $3 == --ik-w && $4 =~ ^W[0-4]$ && $5 == /* ]]; then
     case "$1" in
         1) SEED=2290 ;;

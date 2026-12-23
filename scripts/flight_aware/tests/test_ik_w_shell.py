@@ -65,6 +65,9 @@ if [[ $1 == -u && $2 == scripts/flight_aware/run.py ]]; then
     touch served
     exit 0
 fi
+if [[ $1 == -u && $2 == scripts/flight_aware/ik_w_v3.py ]]; then
+    exec "$REAL_PYTHON" "$@"
+fi
 if [[ $1 == -u ]]; then
     [[ -f checked && $2 == -m && $3 == ambench_learn.policies.pi.eval ]]
     out=${!#}
@@ -78,6 +81,13 @@ if [[ $1 == -u ]]; then
     [[ $PYTHONPATH == "$PWD/scripts/flight_aware:"* && $CUDA_VISIBLE_DEVICES == 0 ]]
     echo "$v" >> calls
     if [[ $CASE == crash && $v == W2 ]]; then exit 41; fi
+    if [[ $CASE == controlled* ]]; then
+        [[ $* == *"--ik-w $v --controlled-delivery"* ]]
+        [[ $PYTHONPATH == *"openpi-client/src"* ]]
+        if [[ $CASE == controlled-crash && $v == W2 ]]; then exit 41; fi
+        cp saved/"$v"/{eval_summary.json,energy_summary.json,initialization.jsonl,energy_trials.jsonl,ik_weights.csv,initial_ee.npy,task_diagnostics.jsonl} "$out"
+        exit 0
+    fi
     cp saved/"$v"/{eval_summary.json,energy_summary.json,initialization.jsonl} "$out"
     echo '{}' > "$out/energy_trials.jsonl"
     echo trace > "$out/ik_weights.csv"

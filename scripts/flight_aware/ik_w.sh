@@ -11,7 +11,8 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID JAX_PLATFORMS=cpu
 
 ik_w_usage() {
     echo "A100: bash $scripts/ik_w.sh serve GPU_ID CHECKPOINT_ROOT" >&2
-    echo "4090: bash $scripts/ik_w.sh compare {1|5|30} CHECKPOINT_ROOT [USER@HOST]" >&2
+    echo "4090: bash $scripts/ik_w.sh {controlled|resume|compare} {1|5|30} CHECKPOINT_ROOT [USER@HOST]" >&2
+    echo "4090: bash $scripts/ik_w.sh status {1|5|30}" >&2
     exit 2
 }
 
@@ -22,6 +23,9 @@ ik_w_healthy() {
     [[ $status == 200 ]]
 }
 
+if [[ $# == 2 && $1 == status ]]; then
+    exec python "$scripts/ik_w_v3.py" status "$2"
+fi
 [[ $# -ge 3 && $3 == /* ]] || ik_w_usage
 checkpoint="${3%/}/pi05_am_bench_lemon_ee_flight/$experiment/10000"
 if [[ $1 == serve ]]; then
@@ -32,13 +36,16 @@ if [[ $1 == serve ]]; then
         --port 8007 --device cuda:0 --serve-seed 2000 --paired-noise
 fi
 
-[[ $1 == compare && ( $2 == 1 || $2 == 5 || $2 == 30 ) && \
+[[ $1 =~ ^(compare|controlled|resume|check)$ && ( $2 == 1 || $2 == 5 || $2 == 30 ) && \
    ( $# == 3 || ( $# == 4 && $4 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$ ) ) ]] || ik_w_usage
 count=$2
 export CUDA_VISIBLE_DEVICES=0
 export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
 export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
 export PYTHONPATH="$PWD/ext/openpi/packages/openpi-client/src${PYTHONPATH:+:$PYTHONPATH}"
+if [[ $1 == controlled || $1 == resume ]]; then
+    exec python -u "$scripts/ik_w_v3.py" "$@"
+fi
 nvidia-smi -i 0 --query-gpu=index,name,memory.used,memory.total --format=csv
 command -v curl >/dev/null
 if ! ik_w_healthy 2>/dev/null; then
@@ -64,6 +71,8 @@ client = WebsocketClientPolicy(host="127.0.0.1", port=18007)
 validate_server(client.get_server_metadata(), sys.argv[1])
 print("[OK] Paired EE-Flight service", sys.argv[1])
 PY
+
+if [[ $1 == check ]]; then exit 0; fi
 
 mkdir -p results
 output=$(mktemp -d "$PWD/results/ik-w${count}-XXXXXXXX")

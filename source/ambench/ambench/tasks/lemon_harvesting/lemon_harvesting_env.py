@@ -418,6 +418,14 @@ class LemonHarvesting(BaseEnv):
             "gripper_width_m": self.robot.data.joint_pos[:, self.gripper_joint_ids].sum(dim=1),
             "lemon_grasped_and_detached": grasped,
         }
+        # Evaluate on every physical step before auto-reset. Keep the unmodified
+        # v2 flag as a counterfactual diagnostic, even on accidental bin entries.
+        check = getattr(self, "controlled_delivery_check", None)
+        if check is not None:
+            if self.num_envs != 1:
+                raise ValueError("Controlled delivery requires a single environment.")
+            confirmed = confirmed & bool(check(diagnostics))
+            diagnostics["controlled_delivery_confirmed"] = confirmed
         self.extras["task_diagnostics"] = {key: value.detach().clone() for key, value in diagnostics.items()}
         return confirmed, {
             "lemon_grasped_and_detached": grasped,

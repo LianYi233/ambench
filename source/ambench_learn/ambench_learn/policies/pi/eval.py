@@ -77,6 +77,11 @@ parser.add_argument(
     help="Paired EE-Flight IK weight comparison via scripts/flight_aware/ik_w.sh.",
 )
 parser.add_argument(
+    "--controlled-delivery",
+    action="store_true",
+    help="Require an intentional opening and a measured release at the bin for an isolated IK W trial.",
+)
+parser.add_argument(
     "--expected-checkpoint",
     type=str,
     default=None,
@@ -137,6 +142,16 @@ except ValueError as error:
     parser.error(str(error))
 if not args_cli.prompt:
     parser.error("--prompt is required.")
+if args_cli.controlled_delivery and not (
+    args_cli.ik_w
+    and args_cli.num_rollouts == 1
+    and args_cli.seed in (2290, *range(2300, 2305), *range(2400, 2430))
+    and args_cli.release_force_threshold_n == 0.05
+    and args_cli.delivery_confirm_s == 0.3
+    and args_cli.battery_capacity_wh == 100
+    and args_cli.battery_initial_soc == 1
+):
+    parser.error("--controlled-delivery requires the single-scene W protocol. Use ik_w.sh controlled.")
 if args_cli.ik_w and not (
     not args_cli.wholebody
     and not args_cli.wholebody_d
@@ -147,7 +162,7 @@ if args_cli.ik_w and not (
     and args_cli.evaluation_protocol == "energy_budget"
     and args_cli.expected_checkpoint
     and args_cli.num_envs == 1
-    and (args_cli.seed, args_cli.num_rollouts) in ((2290, 1), (2300, 5), (2400, 30))
+    and (args_cli.controlled_delivery or (args_cli.seed, args_cli.num_rollouts) in ((2290, 1), (2300, 5), (2400, 30)))
     and not args_cli.disturbance
     and args_cli.n_action_steps == 25
     and args_cli.policy_target_hz == 20
@@ -268,7 +283,14 @@ def _run_rollout_batch(
     d_trial = wb_d.Trial(args.wholebody_d, batch.seed, raw_obs) if args.wholebody_d else None
 
     w_trial = (
-        ik_w.Trial(args.ik_w, batch.seed, raw_obs, env.unwrapped, task_diagnostics_log.path.parent)
+        ik_w.Trial(
+            args.ik_w,
+            batch.seed,
+            raw_obs,
+            env.unwrapped,
+            task_diagnostics_log.path.parent,
+            controlled=args.controlled_delivery,
+        )
         if args.ik_w
         else None
     )
@@ -456,6 +478,8 @@ def _run_rollout_batch(
             extra["wholebody_d"] = d_trial.summary()
         if w_trial is not None:
             extra["ik_w"] = w_trial.summary()
+            if w_trial.delivery is not None:
+                extra["controlled_delivery"] = w_trial.delivery.summary()
         extra["completed"] = termination_reasons[env_index] not in (
             "app_stopped",
             "interrupted",
@@ -597,6 +621,8 @@ def main() -> None:
             "score": "remaining_fraction_of_initial_usable_energy_on_success_else_zero",
             "depletion_tie": "failure",
         })
+    if args.controlled_delivery:
+        protocol_metadata.update(success="controlled_delivery_v3", controlled_delivery=ik_w.PROTOCOL)
     eval_run = EvalRun(
         output_dir=run_dir,
         policy="PI",
